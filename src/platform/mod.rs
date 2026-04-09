@@ -1,0 +1,360 @@
+mod linux;
+mod macos;
+mod windows;
+mod wsl2;
+
+const UNIX_INSTALL_DIR_SUFFIX: &str = ".local/share/im-switch.zellij";
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Arch {
+    X86_64,
+    Aarch64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Platform {
+    Linux(Arch),
+    MacOS(Arch),
+    Wsl2(Arch),
+    Windows(Arch),
+}
+
+/// Result of attempting to resolve the install directory.
+pub enum InstallDirResolution {
+    /// Already resolved synchronously (e.g., from LOCALAPPDATA on Windows).
+    Resolved(String),
+    /// Need to run this command; pass stdout to `install_dir_from_output()`.
+    NeedsCommand(Vec<String>),
+}
+
+impl Platform {
+    /// Detect platform from `uname -sm` result.
+    ///
+    /// If `uname` succeeded, parses the output. On WSL2, `WSL_DISTRO_NAME`
+    /// env var distinguishes it from native Linux.
+    /// If `uname` failed (e.g., on native Windows), falls back to
+    /// Windows-specific env var detection.
+    pub fn detect_from_uname(exit_code: Option<i32>, stdout: &str) -> Option<Self> {
+        if exit_code == Some(0) {
+            if let Some(p) = Self::detect_uname(stdout) {
+                return Some(p);
+            }
+        }
+        Self::detect_windows_env()
+    }
+
+    pub fn download_target(&self) -> &str {
+        match self {
+            Platform::Linux(arch) => linux::download_target(arch),
+            Platform::MacOS(arch) => macos::download_target(arch),
+            Platform::Wsl2(arch) => wsl2::download_target(arch),
+            Platform::Windows(arch) => windows::download_target(arch),
+        }
+    }
+
+    pub fn cli_filename(&self) -> &str {
+        match self {
+            Platform::Linux(_) => linux::cli_filename(),
+            Platform::MacOS(_) => macos::cli_filename(),
+            Platform::Wsl2(_) => wsl2::cli_filename(),
+            Platform::Windows(_) => windows::cli_filename(),
+        }
+    }
+
+    pub fn config_suffix(&self) -> &str {
+        match self {
+            Platform::Linux(_) => linux::config_suffix(),
+            Platform::MacOS(_) => macos::config_suffix(),
+            Platform::Wsl2(_) => wsl2::config_suffix(),
+            Platform::Windows(_) => windows::config_suffix(),
+        }
+    }
+
+    pub fn switch_command(&self, cli_path: &str, im_value: &str) -> Vec<String> {
+        match self {
+            Platform::Linux(_) => linux::switch_command(cli_path, im_value),
+            Platform::MacOS(_) => macos::switch_command(cli_path, im_value),
+            Platform::Wsl2(_) => wsl2::switch_command(cli_path, im_value),
+            Platform::Windows(_) => windows::switch_command(cli_path, im_value),
+        }
+    }
+
+    /// Resolve the install directory.
+    ///
+    /// On Windows, returns `Resolved` immediately using `LOCALAPPDATA`.
+    /// On Unix platforms, returns `NeedsCommand` to run `echo $HOME`.
+    pub fn resolve_install_dir(&self) -> InstallDirResolution {
+        match self {
+            Platform::Windows(_) => {
+                if let Ok(base) = std::env::var("LOCALAPPDATA") {
+                    InstallDirResolution::Resolved(windows::install_dir(&base))
+                } else {
+                    // Fallback: should not happen on Windows
+                    InstallDirResolution::NeedsCommand(home_command())
+                }
+            }
+            _ => InstallDirResolution::NeedsCommand(home_command()),
+        }
+    }
+
+    /// Build install directory from command output (the resolved home path).
+    pub fn install_dir_from_output(&self, home: &str) -> Option<String> {
+        let home = home.trim();
+        if home.is_empty() {
+            return None;
+        }
+        Some(format!("{}/{}", home, UNIX_INSTALL_DIR_SUFFIX))
+    }
+
+    /// Build the mkdir command for creating the install directory.
+    ///
+    /// - Unix: `mkdir -p <dir>`
+    /// - Windows: `mkdir <dir>` (creates parent directories automatically)
+    pub fn mkdir_command(&self, dir: &str) -> Vec<String> {
+        match self {
+            Platform::Windows(_) => vec!["mkdir".to_string(), dir.to_string()],
+            _ => vec!["mkdir".to_string(), "-p".to_string(), dir.to_string()],
+        }
+    }
+
+    /// Return the post-extract command (e.g., chmod), if any.
+    ///
+    /// Returns `None` on Windows where chmod is not needed.
+    pub fn post_extract_command(&self, cli_path: &str) -> Option<Vec<String>> {
+        match self {
+            Platform::Windows(_) => None,
+            _ => Some(vec![
+                "chmod".to_string(),
+                "+x".to_string(),
+                cli_path.to_string(),
+            ]),
+        }
+    }
+
+    fn detect_uname(uname_output: &str) -> Option<Self> {
+        let is_wsl2 = std::env::var("WSL_DISTRO_NAME").is_ok();
+        let trimmed = uname_output.trim();
+        let (os, arch_str) = trimmed.split_once(' ')?;
+        let arch = parse_arch(arch_str)?;
+        match os {
+            "Linux" if is_wsl2 => Some(Platform::Wsl2(arch)),
+            "Linux" => Some(Platform::Linux(arch)),
+            "Darwin" => Some(Platform::MacOS(arch)),
+            _ => None,
+        }
+    }
+
+    fn detect_windows_env() -> Option<Self> {
+        if std::env::var("OS").ok().as_deref() != Some("Windows_NT") {
+            return None;
+        }
+        let arch_str = std::env::var("PROCESSOR_ARCHITECTURE").ok()?;
+        let arch = match arch_str.as_str() {
+            "AMD64" => Arch::X86_64,
+            "ARM64" => Arch::Aarch64,
+            _ => return None,
+        };
+        Some(Platform::Windows(arch))
+    }
+}
+
+fn home_command() -> Vec<String> {
+    vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        "echo $HOME".to_string(),
+    ]
+}
+
+fn parse_arch(s: &str) -> Option<Arch> {
+    match s {
+        "x86_64" => Some(Arch::X86_64),
+        "aarch64" | "arm64" => Some(Arch::Aarch64),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Note: detect_uname() depends on WSL_DISTRO_NAME env var at runtime.
+    // These tests assume non-WSL2 environment.
+
+    #[test]
+    fn test_detect_linux_x86_64() {
+        if std::env::var("WSL_DISTRO_NAME").is_ok() {
+            return;
+        }
+        assert_eq!(
+            Platform::detect_from_uname(Some(0), "Linux x86_64"),
+            Some(Platform::Linux(Arch::X86_64))
+        );
+    }
+
+    #[test]
+    fn test_detect_linux_aarch64() {
+        if std::env::var("WSL_DISTRO_NAME").is_ok() {
+            return;
+        }
+        assert_eq!(
+            Platform::detect_from_uname(Some(0), "Linux aarch64"),
+            Some(Platform::Linux(Arch::Aarch64))
+        );
+    }
+
+    #[test]
+    fn test_detect_macos_x86_64() {
+        assert_eq!(
+            Platform::detect_from_uname(Some(0), "Darwin x86_64"),
+            Some(Platform::MacOS(Arch::X86_64))
+        );
+    }
+
+    #[test]
+    fn test_detect_macos_arm64() {
+        assert_eq!(
+            Platform::detect_from_uname(Some(0), "Darwin arm64"),
+            Some(Platform::MacOS(Arch::Aarch64))
+        );
+    }
+
+    #[test]
+    fn test_detect_trailing_newline() {
+        if std::env::var("WSL_DISTRO_NAME").is_ok() {
+            return;
+        }
+        assert_eq!(
+            Platform::detect_from_uname(Some(0), "Linux x86_64\n"),
+            Some(Platform::Linux(Arch::X86_64))
+        );
+    }
+
+    #[test]
+    fn test_detect_unsupported() {
+        // On non-Windows, both uname parse and Windows env detection fail
+        if std::env::var("OS").ok().as_deref() == Some("Windows_NT") {
+            return;
+        }
+        assert_eq!(Platform::detect_from_uname(Some(0), "FreeBSD amd64"), None);
+        assert_eq!(Platform::detect_from_uname(Some(1), ""), None);
+    }
+
+    #[test]
+    fn test_download_targets() {
+        assert_eq!(
+            Platform::Linux(Arch::X86_64).download_target(),
+            "x86_64-unknown-linux-musl"
+        );
+        assert_eq!(
+            Platform::Linux(Arch::Aarch64).download_target(),
+            "aarch64-unknown-linux-musl"
+        );
+        assert_eq!(
+            Platform::MacOS(Arch::X86_64).download_target(),
+            "x86_64-apple-darwin"
+        );
+        assert_eq!(
+            Platform::MacOS(Arch::Aarch64).download_target(),
+            "aarch64-apple-darwin"
+        );
+        assert_eq!(
+            Platform::Wsl2(Arch::X86_64).download_target(),
+            "x86_64-pc-windows-msvc"
+        );
+        assert_eq!(
+            Platform::Windows(Arch::X86_64).download_target(),
+            "x86_64-pc-windows-msvc"
+        );
+        assert_eq!(
+            Platform::Windows(Arch::Aarch64).download_target(),
+            "aarch64-pc-windows-msvc"
+        );
+    }
+
+    #[test]
+    fn test_cli_filenames() {
+        assert_eq!(Platform::Linux(Arch::X86_64).cli_filename(), "im-switch");
+        assert_eq!(Platform::MacOS(Arch::Aarch64).cli_filename(), "im-switch");
+        assert_eq!(
+            Platform::Wsl2(Arch::X86_64).cli_filename(),
+            "im-switch.exe"
+        );
+        assert_eq!(
+            Platform::Windows(Arch::X86_64).cli_filename(),
+            "im-switch.exe"
+        );
+    }
+
+    #[test]
+    fn test_config_suffixes() {
+        assert_eq!(Platform::Linux(Arch::X86_64).config_suffix(), "");
+        assert_eq!(Platform::MacOS(Arch::Aarch64).config_suffix(), "_mac");
+        assert_eq!(Platform::Wsl2(Arch::X86_64).config_suffix(), "_windows");
+        assert_eq!(Platform::Windows(Arch::X86_64).config_suffix(), "_windows");
+    }
+
+    #[test]
+    fn test_switch_commands() {
+        assert_eq!(
+            Platform::Linux(Arch::X86_64).switch_command("/path/im-switch", "keyboard-us"),
+            vec!["/path/im-switch", "set", "keyboard-us"]
+        );
+        assert_eq!(
+            Platform::MacOS(Arch::Aarch64)
+                .switch_command("/path/im-switch", "com.apple.keylayout.ABC"),
+            vec!["/path/im-switch", "set", "com.apple.keylayout.ABC"]
+        );
+        assert_eq!(
+            Platform::Wsl2(Arch::X86_64).switch_command("/path/im-switch.exe", "disable"),
+            vec!["/path/im-switch.exe", "ime", "disable"]
+        );
+        assert_eq!(
+            Platform::Windows(Arch::X86_64).switch_command("/path/im-switch.exe", "disable"),
+            vec!["/path/im-switch.exe", "ime", "disable"]
+        );
+    }
+
+    #[test]
+    fn test_install_dir_from_output() {
+        let linux = Platform::Linux(Arch::X86_64);
+        assert_eq!(
+            linux.install_dir_from_output("/home/user"),
+            Some("/home/user/.local/share/im-switch.zellij".to_string())
+        );
+        assert_eq!(
+            linux.install_dir_from_output("/home/user\n"),
+            Some("/home/user/.local/share/im-switch.zellij".to_string())
+        );
+        assert_eq!(linux.install_dir_from_output(""), None);
+        assert_eq!(linux.install_dir_from_output("  \n"), None);
+    }
+
+    #[test]
+    fn test_mkdir_command() {
+        assert_eq!(
+            Platform::Linux(Arch::X86_64).mkdir_command("/path/to/dir"),
+            vec!["mkdir", "-p", "/path/to/dir"]
+        );
+        assert_eq!(
+            Platform::Windows(Arch::X86_64).mkdir_command("C:/path/to/dir"),
+            vec!["mkdir", "C:/path/to/dir"]
+        );
+    }
+
+    #[test]
+    fn test_post_extract_command() {
+        assert_eq!(
+            Platform::Linux(Arch::X86_64).post_extract_command("/path/im-switch"),
+            Some(vec![
+                "chmod".to_string(),
+                "+x".to_string(),
+                "/path/im-switch".to_string()
+            ])
+        );
+        assert_eq!(
+            Platform::Windows(Arch::X86_64).post_extract_command("/path/im-switch.exe"),
+            None
+        );
+    }
+}
