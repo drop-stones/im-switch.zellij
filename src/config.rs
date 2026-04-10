@@ -1,6 +1,23 @@
 use std::collections::BTreeMap;
 
 const CONFIG_KEY_PREFIX: &str = "default_im";
+const CONFIG_KEY_STRATEGY: &str = "strategy";
+
+/// Switching strategy for input method changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Strategy {
+    /// Always switch to `default_im` when leaving the base mode.
+    Fixed,
+    /// Capture the current IM when leaving the base mode and restore it on return.
+    /// Also tracks per-pane IM state to restore on pane focus changes.
+    Restore,
+}
+
+impl Default for Strategy {
+    fn default() -> Self {
+        Self::Fixed
+    }
+}
 
 /// Parse the default IM value from plugin configuration.
 ///
@@ -11,6 +28,16 @@ const CONFIG_KEY_PREFIX: &str = "default_im";
 pub fn parse_default_im(config: &BTreeMap<String, String>, suffix: &str) -> Option<String> {
     let key = format!("{}{}", CONFIG_KEY_PREFIX, suffix);
     config.get(&key).cloned()
+}
+
+/// Parse the switching strategy from plugin configuration.
+///
+/// Defaults to `Strategy::Fixed` when unset or unrecognized.
+pub fn parse_strategy(config: &BTreeMap<String, String>) -> Strategy {
+    match config.get(CONFIG_KEY_STRATEGY).map(|s| s.as_str()) {
+        Some("restore") => Strategy::Restore,
+        _ => Strategy::Fixed,
+    }
 }
 
 #[cfg(test)]
@@ -59,5 +86,32 @@ mod tests {
     fn test_parse_missing() {
         let config = BTreeMap::new();
         assert_eq!(parse_default_im(&config, ""), None);
+    }
+
+    #[test]
+    fn test_parse_strategy_default() {
+        let config = BTreeMap::new();
+        assert_eq!(parse_strategy(&config), Strategy::Fixed);
+    }
+
+    #[test]
+    fn test_parse_strategy_fixed() {
+        let mut config = BTreeMap::new();
+        config.insert("strategy".to_string(), "fixed".to_string());
+        assert_eq!(parse_strategy(&config), Strategy::Fixed);
+    }
+
+    #[test]
+    fn test_parse_strategy_restore() {
+        let mut config = BTreeMap::new();
+        config.insert("strategy".to_string(), "restore".to_string());
+        assert_eq!(parse_strategy(&config), Strategy::Restore);
+    }
+
+    #[test]
+    fn test_parse_strategy_unknown_defaults_to_fixed() {
+        let mut config = BTreeMap::new();
+        config.insert("strategy".to_string(), "nonsense".to_string());
+        assert_eq!(parse_strategy(&config), Strategy::Fixed);
     }
 }
