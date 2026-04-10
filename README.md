@@ -114,6 +114,18 @@ The plugin uses `ModeInfo.base_mode` to determine the zellij base mode (typicall
 
 On platforms where IM query is not supported, the Restore strategy silently falls back to Fixed-like behavior.
 
+## Troubleshooting
+
+The plugin logs to zellij's log file. To find the log location:
+
+```sh
+zellij setup --check
+```
+
+Typical log path: `/tmp/zellij-<UID>/zellij-log/zellij.log`
+
+Look for lines prefixed with `im-switch:` for plugin-specific messages.
+
 ## Development
 
 ```sh
