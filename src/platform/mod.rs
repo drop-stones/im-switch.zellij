@@ -79,6 +79,19 @@ impl Platform {
         }
     }
 
+    /// Build the command to query the current input method.
+    ///
+    /// Returns `None` on platforms where querying is not yet supported
+    /// (Windows/WSL2). Callers should fall back to Fixed-like behavior
+    /// (no capture, no restore) when this returns `None`.
+    pub fn get_command(&self, cli_path: &str) -> Option<Vec<String>> {
+        match self {
+            Platform::Linux(_) => Some(linux::get_command(cli_path)),
+            Platform::MacOS(_) => Some(macos::get_command(cli_path)),
+            Platform::Wsl2(_) | Platform::Windows(_) => None,
+        }
+    }
+
     /// Resolve the install directory.
     ///
     /// On Windows, returns `Resolved` immediately using `LOCALAPPDATA`.
@@ -339,6 +352,26 @@ mod tests {
         assert_eq!(
             Platform::Windows(Arch::X86_64).mkdir_command("C:/path/to/dir"),
             vec!["mkdir", "C:/path/to/dir"]
+        );
+    }
+
+    #[test]
+    fn test_get_command() {
+        assert_eq!(
+            Platform::Linux(Arch::X86_64).get_command("/path/im-switch"),
+            Some(vec!["/path/im-switch".to_string(), "get".to_string()])
+        );
+        assert_eq!(
+            Platform::MacOS(Arch::Aarch64).get_command("/path/im-switch"),
+            Some(vec!["/path/im-switch".to_string(), "get".to_string()])
+        );
+        assert_eq!(
+            Platform::Wsl2(Arch::X86_64).get_command("/path/im-switch.exe"),
+            None
+        );
+        assert_eq!(
+            Platform::Windows(Arch::X86_64).get_command("/path/im-switch.exe"),
+            None
         );
     }
 

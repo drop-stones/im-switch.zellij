@@ -22,3 +22,7 @@ pub fn switch_command(cli_path: &str, im_value: &str) -> Vec<String> {
         im_value.to_string(),
     ]
 }
+
+pub fn get_command(cli_path: &str) -> Vec<String> {
+    vec![cli_path.to_string(), "get".to_string()]
+}
