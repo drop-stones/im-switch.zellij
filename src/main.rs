@@ -7,20 +7,54 @@ use zellij_tile::prelude::*;
 
 use cli::{
     CliSetupPhase, CMD_CHECK_VERSION, CMD_CHMOD, CMD_DETECT_PLATFORM, CMD_DOWNLOAD, CMD_EXTRACT,
-    CMD_KEY, CMD_MKDIR, CMD_RESOLVE_HOME, CMD_SWITCH_IM, REQUIRED_CLI_VERSION,
+    CMD_GET_IM, CMD_KEY, CMD_MKDIR, CMD_RESOLVE_HOME, CMD_SWITCH_IM, REQUIRED_CLI_VERSION,
 };
+use config::Strategy;
 use platform::{InstallDirResolution, Platform};
 
+/// Represents the input method state this plugin has last committed.
+///
+/// Used only by the Restore strategy to decide whether the current IM
+/// needs to be captured (before switching away from a known per-pane
+/// state) and what to restore.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Committed {
+    /// No action has been taken yet; we don't know the current IM.
+    Unknown,
+    /// The IM was last set to the configured `default_im`.
+    DefaultIm,
+    /// The IM reflects the state captured for this terminal pane.
+    PaneIm(u32),
+}
+
 struct State {
+    // CLI setup
     setup_phase: CliSetupPhase,
     platform: Option<Platform>,
     install_dir: String,
     cli_path: String,
     default_im: Option<String>,
+    strategy: Strategy,
+    raw_config: BTreeMap<String, String>,
+
+    // Mode tracking
     current_mode: InputMode,
     base_mode: InputMode,
     mode_info: Option<ModeInfo>,
-    raw_config: BTreeMap<String, String>,
+
+    // Focus tracking (used by Restore strategy)
+    tab_infos: Vec<TabInfo>,
+    pane_manifest: PaneManifest,
+    focused_pane: Option<u32>,
+
+    // Restore strategy state machine
+    pane_ims: BTreeMap<u32, String>,
+    committed: Committed,
+    capture_done_for: Option<u32>,
+    io_busy: bool,
+    pending_recheck: bool,
+    get_target: Option<u32>,
+    set_target: Option<Committed>,
 }
 
 impl Default for State {
@@ -31,10 +65,21 @@ impl Default for State {
             install_dir: String::new(),
             cli_path: String::new(),
             default_im: None,
+            strategy: Strategy::default(),
+            raw_config: BTreeMap::new(),
             current_mode: InputMode::Normal,
             base_mode: InputMode::Normal,
             mode_info: None,
-            raw_config: BTreeMap::new(),
+            tab_infos: Vec::new(),
+            pane_manifest: PaneManifest::default(),
+            focused_pane: None,
+            pane_ims: BTreeMap::new(),
+            committed: Committed::Unknown,
+            capture_done_for: None,
+            io_busy: false,
+            pending_recheck: false,
+            get_target: None,
+            set_target: None,
         }
     }
 }
@@ -47,7 +92,44 @@ impl State {
             .unwrap_or(InputMode::Normal)
     }
 
-    fn switch_im(&self) {
+    fn in_base_mode(&self) -> bool {
+        self.current_mode == self.base_mode
+    }
+
+    fn crosses_base_boundary(&self, old_mode: InputMode, new_mode: InputMode) -> bool {
+        let base = self.base_mode;
+        old_mode == base || new_mode == base
+    }
+
+    /// Determine the focused terminal pane id (ignoring plugin panes)
+    /// based on the latest TabUpdate and PaneUpdate state.
+    fn compute_focused_pane(&self) -> Option<u32> {
+        let active_tab = self.tab_infos.iter().find(|t| t.active)?;
+        let panes = self.pane_manifest.panes.get(&active_tab.position)?;
+        let want_floating = active_tab.are_floating_panes_visible;
+        panes
+            .iter()
+            .find(|p| !p.is_plugin && p.is_focused && p.is_floating == want_floating)
+            .map(|p| p.id)
+    }
+
+    fn cleanup_pane_ims(&mut self) {
+        let mut alive: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+        for panes in self.pane_manifest.panes.values() {
+            for p in panes {
+                if !p.is_plugin {
+                    alive.insert(p.id);
+                }
+            }
+        }
+        self.pane_ims.retain(|k, _| alive.contains(k));
+    }
+
+    // ============================================================
+    // Fixed strategy
+    // ============================================================
+
+    fn fixed_switch_to_default(&self) {
         if self.setup_phase != CliSetupPhase::Ready {
             return;
         }
@@ -62,10 +144,102 @@ impl State {
         run_command(&cmd_refs, cli::make_context(CMD_SWITCH_IM));
     }
 
-    fn should_switch_im(&self, old_mode: InputMode, new_mode: InputMode) -> bool {
-        let base = self.base_mode;
-        old_mode == base || new_mode == base
+    // ============================================================
+    // Restore strategy
+    // ============================================================
+
+    fn desired_state(&self) -> Committed {
+        if !self.in_base_mode() {
+            return Committed::DefaultIm;
+        }
+        match self.focused_pane {
+            Some(p) => Committed::PaneIm(p),
+            None => Committed::Unknown,
+        }
     }
+
+    fn get_cmd_available(&self) -> bool {
+        self.platform
+            .as_ref()
+            .and_then(|p| p.get_command(&self.cli_path))
+            .is_some()
+    }
+
+    fn reconcile(&mut self) {
+        if self.setup_phase != CliSetupPhase::Ready {
+            return;
+        }
+        if self.io_busy {
+            self.pending_recheck = true;
+            return;
+        }
+        self.pending_recheck = false;
+
+        let desired = self.desired_state();
+        if desired == Committed::Unknown {
+            return;
+        }
+        if desired == self.committed {
+            self.capture_done_for = None;
+            return;
+        }
+
+        // Leaving a known PaneIm state: capture first (once per transition).
+        if let Committed::PaneIm(x) = self.committed {
+            if self.capture_done_for != Some(x) && self.get_cmd_available() {
+                self.start_get(x);
+                return;
+            }
+        }
+
+        // Execute the transition to `desired`.
+        match desired {
+            Committed::DefaultIm => {
+                if let Some(im) = self.default_im.clone() {
+                    self.start_set(desired, im);
+                }
+            }
+            Committed::PaneIm(y) => {
+                if let Some(im) = self.pane_ims.get(&y).cloned() {
+                    self.start_set(desired, im);
+                } else {
+                    // No recorded IM for this pane: accept the current IM
+                    // as-is and mark committed synchronously.
+                    self.committed = Committed::PaneIm(y);
+                    self.capture_done_for = None;
+                }
+            }
+            Committed::Unknown => {}
+        }
+    }
+
+    fn start_get(&mut self, pane: u32) {
+        let Some(platform) = &self.platform else {
+            return;
+        };
+        let Some(cmd) = platform.get_command(&self.cli_path) else {
+            return;
+        };
+        let cmd_refs: Vec<&str> = cmd.iter().map(|s| s.as_str()).collect();
+        self.io_busy = true;
+        self.get_target = Some(pane);
+        run_command(&cmd_refs, cli::make_context(CMD_GET_IM));
+    }
+
+    fn start_set(&mut self, target: Committed, im_value: String) {
+        let Some(platform) = &self.platform else {
+            return;
+        };
+        let cmd = platform.switch_command(&self.cli_path, &im_value);
+        let cmd_refs: Vec<&str> = cmd.iter().map(|s| s.as_str()).collect();
+        self.io_busy = true;
+        self.set_target = Some(target);
+        run_command(&cmd_refs, cli::make_context(CMD_SWITCH_IM));
+    }
+
+    // ============================================================
+    // CLI setup state machine
+    // ============================================================
 
     fn start_setup(&mut self) {
         self.setup_phase = CliSetupPhase::DetectingPlatform;
@@ -75,7 +249,6 @@ impl State {
         );
     }
 
-    /// Called after install_dir is resolved. Sets cli_path and checks CLI version.
     fn check_version(&mut self) {
         let platform = self.platform.as_ref().unwrap();
         self.cli_path = format!("{}/{}", self.install_dir, platform.cli_filename());
@@ -114,12 +287,8 @@ impl State {
             CMD_DOWNLOAD => self.handle_download(exit_code, stderr),
             CMD_EXTRACT => self.handle_extract(exit_code),
             CMD_CHMOD => self.handle_chmod(exit_code),
-            CMD_SWITCH_IM => {
-                if exit_code != Some(0) {
-                    let err = std::str::from_utf8(stderr).unwrap_or("");
-                    eprintln!("im-switch: IM switch failed: {}", err);
-                }
-            }
+            CMD_GET_IM => self.handle_get_im_result(exit_code, stdout),
+            CMD_SWITCH_IM => self.handle_switch_im_result(exit_code, stderr),
             _ => {}
         }
     }
@@ -241,8 +410,105 @@ impl State {
     fn become_ready(&mut self) {
         self.setup_phase = CliSetupPhase::Ready;
         eprintln!("im-switch: ready (cli: {})", self.cli_path);
-        if self.current_mode != self.base_mode {
-            self.switch_im();
+
+        match self.strategy {
+            Strategy::Fixed => {
+                if !self.in_base_mode() {
+                    self.fixed_switch_to_default();
+                }
+            }
+            Strategy::Restore => self.reconcile(),
+        }
+    }
+
+    // ============================================================
+    // Restore result handlers
+    // ============================================================
+
+    fn handle_get_im_result(&mut self, exit_code: Option<i32>, stdout: &[u8]) {
+        let pane = self.get_target.take();
+        self.io_busy = false;
+
+        if let Some(p) = pane {
+            if exit_code == Some(0) {
+                let im = std::str::from_utf8(stdout).unwrap_or("").trim();
+                if !im.is_empty() {
+                    self.pane_ims.insert(p, im.to_string());
+                }
+            } else {
+                eprintln!("im-switch: get failed");
+            }
+            // Mark capture attempted (success or failure) so reconcile
+            // doesn't loop retrying.
+            self.capture_done_for = Some(p);
+        }
+
+        self.reconcile();
+    }
+
+    fn handle_switch_im_result(&mut self, exit_code: Option<i32>, stderr: &[u8]) {
+        if let Some(target) = self.set_target.take() {
+            // Restore-strategy set: update committed state.
+            self.io_busy = false;
+            if exit_code == Some(0) {
+                self.committed = target;
+                self.capture_done_for = None;
+            } else {
+                let err = std::str::from_utf8(stderr).unwrap_or("");
+                eprintln!("im-switch: IM set failed: {}", err);
+            }
+            if self.pending_recheck {
+                self.reconcile();
+            }
+        } else {
+            // Fixed-strategy fire-and-forget set: only log errors.
+            if exit_code != Some(0) {
+                let err = std::str::from_utf8(stderr).unwrap_or("");
+                eprintln!("im-switch: IM switch failed: {}", err);
+            }
+        }
+    }
+
+    // ============================================================
+    // Event handling
+    // ============================================================
+
+    fn on_mode_update(&mut self, mode_info: ModeInfo) {
+        let old_mode = self.current_mode;
+        let new_mode = mode_info.mode;
+        self.mode_info = Some(mode_info);
+        self.base_mode = self.resolve_base_mode();
+        self.current_mode = new_mode;
+
+        match self.strategy {
+            Strategy::Fixed => {
+                if self.crosses_base_boundary(old_mode, new_mode) {
+                    self.fixed_switch_to_default();
+                }
+            }
+            Strategy::Restore => self.reconcile(),
+        }
+    }
+
+    fn on_tab_update(&mut self, tabs: Vec<TabInfo>) {
+        self.tab_infos = tabs;
+        self.recompute_focus_and_reconcile();
+    }
+
+    fn on_pane_update(&mut self, manifest: PaneManifest) {
+        self.pane_manifest = manifest;
+        self.cleanup_pane_ims();
+        self.recompute_focus_and_reconcile();
+    }
+
+    fn recompute_focus_and_reconcile(&mut self) {
+        let new_focus = self.compute_focused_pane();
+        if new_focus == self.focused_pane {
+            return;
+        }
+        self.focused_pane = new_focus;
+        if self.strategy == Strategy::Restore {
+            self.reconcile();
         }
     }
 }
@@ -251,6 +517,7 @@ register_plugin!(State);
 
 impl ZellijPlugin for State {
     fn load(&mut self, configuration: BTreeMap<String, String>) {
+        self.strategy = config::parse_strategy(&configuration);
         self.raw_config = configuration;
 
         request_permission(&[
@@ -260,6 +527,8 @@ impl ZellijPlugin for State {
         subscribe(&[
             EventType::PermissionRequestResult,
             EventType::ModeUpdate,
+            EventType::TabUpdate,
+            EventType::PaneUpdate,
             EventType::RunCommandResult,
         ]);
     }
@@ -275,17 +544,9 @@ impl ZellijPlugin for State {
             Event::RunCommandResult(exit_code, ref stdout, ref stderr, ref context) => {
                 self.handle_command_result(exit_code, stdout, stderr, context);
             }
-            Event::ModeUpdate(mode_info) => {
-                let old_mode = self.current_mode;
-                let new_mode = mode_info.mode;
-                self.mode_info = Some(mode_info);
-                self.base_mode = self.resolve_base_mode();
-                self.current_mode = new_mode;
-
-                if self.should_switch_im(old_mode, new_mode) {
-                    self.switch_im();
-                }
-            }
+            Event::ModeUpdate(mode_info) => self.on_mode_update(mode_info),
+            Event::TabUpdate(tabs) => self.on_tab_update(tabs),
+            Event::PaneUpdate(manifest) => self.on_pane_update(manifest),
             _ => {}
         }
         false // no UI to render

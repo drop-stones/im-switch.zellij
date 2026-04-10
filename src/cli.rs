@@ -10,6 +10,7 @@ pub const CMD_DOWNLOAD: &str = "download";
 pub const CMD_EXTRACT: &str = "extract";
 pub const CMD_CHMOD: &str = "chmod";
 pub const CMD_SWITCH_IM: &str = "switch_im";
+pub const CMD_GET_IM: &str = "get_im";
 
 pub const REQUIRED_CLI_VERSION: &str = "0.1.0";
 
