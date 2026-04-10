@@ -15,7 +15,7 @@ pub enum Strategy {
 
 impl Default for Strategy {
     fn default() -> Self {
-        Self::Fixed
+        Self::Restore
     }
 }
 
@@ -35,8 +35,8 @@ pub fn parse_default_im(config: &BTreeMap<String, String>, suffix: &str) -> Opti
 /// Defaults to `Strategy::Fixed` when unset or unrecognized.
 pub fn parse_strategy(config: &BTreeMap<String, String>) -> Strategy {
     match config.get(CONFIG_KEY_STRATEGY).map(|s| s.as_str()) {
-        Some("restore") => Strategy::Restore,
-        _ => Strategy::Fixed,
+        Some("fixed") => Strategy::Fixed,
+        _ => Strategy::Restore,
     }
 }
 
@@ -91,7 +91,7 @@ mod tests {
     #[test]
     fn test_parse_strategy_default() {
         let config = BTreeMap::new();
-        assert_eq!(parse_strategy(&config), Strategy::Fixed);
+        assert_eq!(parse_strategy(&config), Strategy::Restore);
     }
 
     #[test]
@@ -109,9 +109,9 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_strategy_unknown_defaults_to_fixed() {
+    fn test_parse_strategy_unknown_defaults_to_restore() {
         let mut config = BTreeMap::new();
         config.insert("strategy".to_string(), "nonsense".to_string());
-        assert_eq!(parse_strategy(&config), Strategy::Fixed);
+        assert_eq!(parse_strategy(&config), Strategy::Restore);
     }
 }
