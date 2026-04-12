@@ -3,6 +3,8 @@ mod macos;
 mod windows;
 mod wsl2;
 
+use crate::config;
+
 const UNIX_INSTALL_DIR_SUFFIX: &str = ".local/share/im-switch.zellij";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -61,12 +63,19 @@ impl Platform {
         }
     }
 
-    pub fn config_suffix(&self) -> &str {
+    /// Resolve the default IM value for non-base modes.
+    ///
+    /// - Linux/macOS: read from user config (`default_im`, `default_im_mac`)
+    /// - Windows/WSL2: always `"disable"` (IME is toggled, not named)
+    pub fn resolve_default_im(
+        &self,
+        config: &std::collections::BTreeMap<String, String>,
+    ) -> Option<String> {
         match self {
-            Platform::Linux(_) => linux::config_suffix(),
-            Platform::MacOS(_) => macos::config_suffix(),
-            Platform::Wsl2(_) => wsl2::config_suffix(),
-            Platform::Windows(_) => windows::config_suffix(),
+            Platform::Linux(_) => config::parse_default_im(config, linux::config_suffix()),
+            Platform::MacOS(_) => config::parse_default_im(config, macos::config_suffix()),
+            Platform::Wsl2(_) => Some(wsl2::default_im().to_string()),
+            Platform::Windows(_) => Some(windows::default_im().to_string()),
         }
     }
 
@@ -300,11 +309,36 @@ mod tests {
     }
 
     #[test]
-    fn test_config_suffixes() {
-        assert_eq!(Platform::Linux(Arch::X86_64).config_suffix(), "");
-        assert_eq!(Platform::MacOS(Arch::Aarch64).config_suffix(), "_mac");
-        assert_eq!(Platform::Wsl2(Arch::X86_64).config_suffix(), "_windows");
-        assert_eq!(Platform::Windows(Arch::X86_64).config_suffix(), "_windows");
+    fn test_resolve_default_im() {
+        let mut config = std::collections::BTreeMap::new();
+        config.insert("default_im".to_string(), "keyboard-us".to_string());
+        config.insert(
+            "default_im_mac".to_string(),
+            "com.apple.keylayout.ABC".to_string(),
+        );
+
+        assert_eq!(
+            Platform::Linux(Arch::X86_64).resolve_default_im(&config),
+            Some("keyboard-us".to_string())
+        );
+        assert_eq!(
+            Platform::MacOS(Arch::Aarch64).resolve_default_im(&config),
+            Some("com.apple.keylayout.ABC".to_string())
+        );
+        // Windows/WSL2 always return "disable" regardless of config
+        assert_eq!(
+            Platform::Wsl2(Arch::X86_64).resolve_default_im(&config),
+            Some("disable".to_string())
+        );
+        assert_eq!(
+            Platform::Windows(Arch::X86_64).resolve_default_im(&config),
+            Some("disable".to_string())
+        );
+        // Linux without config returns None
+        assert_eq!(
+            Platform::Linux(Arch::X86_64).resolve_default_im(&std::collections::BTreeMap::new()),
+            None
+        );
     }
 
     #[test]

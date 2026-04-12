@@ -32,7 +32,8 @@ The IM to switch to in non-base modes. The plugin auto-detects your platform and
 |---|---|
 | `default_im` | Linux |
 | `default_im_mac` | macOS |
-| `default_im_windows` | Windows / WSL2 |
+
+On Windows/WSL2, IME is automatically disabled in non-base modes (no configuration needed).
 
 ### `strategy`
 

@@ -32,7 +32,7 @@ pub fn parse_default_im(config: &BTreeMap<String, String>, suffix: &str) -> Opti
 
 /// Parse the switching strategy from plugin configuration.
 ///
-/// Defaults to `Strategy::Fixed` when unset or unrecognized.
+/// Defaults to `Strategy::Restore` when unset or unrecognized.
 pub fn parse_strategy(config: &BTreeMap<String, String>) -> Strategy {
     match config.get(CONFIG_KEY_STRATEGY).map(|s| s.as_str()) {
         Some("fixed") => Strategy::Fixed,
@@ -51,7 +51,6 @@ mod tests {
             "default_im_mac".to_string(),
             "com.apple.keylayout.ABC".to_string(),
         );
-        config.insert("default_im_windows".to_string(), "disable".to_string());
         config
     }
 
@@ -70,15 +69,6 @@ mod tests {
         assert_eq!(
             parse_default_im(&config, "_mac"),
             Some("com.apple.keylayout.ABC".to_string())
-        );
-    }
-
-    #[test]
-    fn test_parse_windows() {
-        let config = make_config();
-        assert_eq!(
-            parse_default_im(&config, "_windows"),
-            Some("disable".to_string())
         );
     }
 

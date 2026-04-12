@@ -13,8 +13,8 @@ pub fn cli_filename() -> &'static str {
     "im-switch.exe"
 }
 
-pub fn config_suffix() -> &'static str {
-    "_windows"
+pub fn default_im() -> &'static str {
+    "disable"
 }
 
 /// Windows switch command: `im-switch.exe ime <enable|disable>`

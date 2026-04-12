@@ -151,7 +151,7 @@ plugin location="https://github.com/drop-stones/im-switch.zellij/releases/latest
 Platform-specific config keys:
 - `default_im` — Linux
 - `default_im_mac` — macOS
-- `default_im_windows` — Windows/WSL2
+- Windows/WSL2 — no config needed (always `ime disable`)
 
 ## Source files
 

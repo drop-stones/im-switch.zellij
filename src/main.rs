@@ -301,7 +301,7 @@ impl State {
             return;
         };
 
-        self.default_im = config::parse_default_im(&self.raw_config, platform.config_suffix());
+        self.default_im = platform.resolve_default_im(&self.raw_config);
 
         match platform.resolve_install_dir() {
             InstallDirResolution::Resolved(dir) => {
