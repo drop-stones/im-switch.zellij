@@ -24,7 +24,6 @@ impl Default for Strategy {
 /// Looks up the platform-specific key based on suffix:
 /// - `""` (Linux): `default_im`
 /// - `"_mac"` (macOS): `default_im_mac`
-/// - `"_windows"` (Windows/WSL2): `default_im_windows`
 pub fn parse_default_im(config: &BTreeMap<String, String>, suffix: &str) -> Option<String> {
     let key = format!("{}{}", CONFIG_KEY_PREFIX, suffix);
     config.get(&key).cloned()

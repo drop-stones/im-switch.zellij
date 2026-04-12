@@ -161,8 +161,8 @@ Platform-specific config keys:
 - `src/platform/mod.rs` — Platform enum, detection, install dir resolution
 - `src/platform/linux.rs` — Linux-specific: musl download target, `set`/`get` commands
 - `src/platform/macos.rs` — macOS-specific: darwin download target, `set`/`get` commands
-- `src/platform/wsl2.rs` — WSL2-specific: windows-msvc target, `ime` command, no `get`
-- `src/platform/windows.rs` — Native Windows: LOCALAPPDATA install dir, `ime` command
+- `src/platform/wsl2.rs` — WSL2-specific: windows-msvc target, `ime` subcommands
+- `src/platform/windows.rs` — Native Windows: LOCALAPPDATA install dir, `ime` subcommands
 
 ## Future work
 
