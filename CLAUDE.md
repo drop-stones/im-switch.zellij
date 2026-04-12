@@ -116,7 +116,7 @@ Focus determination:
 - Focused terminal pane from `PaneUpdate` (`PaneInfo.is_focused && !is_plugin`)
 - Floating vs tiled resolved via `TabInfo.are_floating_panes_visible`
 
-Platform limitation: Windows/WSL2 do not support `get_command` yet. Restore strategy silently falls back to Fixed-like behavior on those platforms.
+Windows/WSL2 use `ime get`/`ime enable`/`ime disable` subcommands instead of `get`/`set <name>`. The captured value (`enable`/`disable`) is passed directly to `switch_command` for restoration.
 
 ### Permissions
 
@@ -166,5 +166,4 @@ Platform-specific config keys:
 
 ## Future work
 
-- [ ] Windows/WSL2: implement `get_command` for Restore strategy support
 - [ ] Windows/WSL2: real device testing

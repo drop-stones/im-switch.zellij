@@ -158,13 +158,6 @@ impl State {
         }
     }
 
-    fn get_cmd_available(&self) -> bool {
-        self.platform
-            .as_ref()
-            .and_then(|p| p.get_command(&self.cli_path))
-            .is_some()
-    }
-
     fn reconcile(&mut self) {
         if self.setup_phase != CliSetupPhase::Ready {
             return;
@@ -186,7 +179,7 @@ impl State {
 
         // Leaving a known PaneIm state: capture first (once per transition).
         if let Committed::PaneIm(x) = self.committed {
-            if self.capture_done_for != Some(x) && self.get_cmd_available() {
+            if self.capture_done_for != Some(x) {
                 self.start_get(x);
                 return;
             }
@@ -217,9 +210,7 @@ impl State {
         let Some(platform) = &self.platform else {
             return;
         };
-        let Some(cmd) = platform.get_command(&self.cli_path) else {
-            return;
-        };
+        let cmd = platform.get_command(&self.cli_path);
         let cmd_refs: Vec<&str> = cmd.iter().map(|s| s.as_str()).collect();
         self.io_busy = true;
         self.get_target = Some(pane);

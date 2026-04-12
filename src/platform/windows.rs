@@ -26,6 +26,14 @@ pub fn switch_command(cli_path: &str, im_value: &str) -> Vec<String> {
     ]
 }
 
+pub fn get_command(cli_path: &str) -> Vec<String> {
+    vec![
+        cli_path.to_string(),
+        "ime".to_string(),
+        "get".to_string(),
+    ]
+}
+
 /// Install directory under `%LOCALAPPDATA%`.
 pub fn install_dir(local_app_data: &str) -> String {
     format!("{}/{}", local_app_data, INSTALL_DIR_NAME)

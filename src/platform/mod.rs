@@ -89,15 +89,12 @@ impl Platform {
     }
 
     /// Build the command to query the current input method.
-    ///
-    /// Returns `None` on platforms where querying is not yet supported
-    /// (Windows/WSL2). Callers should fall back to Fixed-like behavior
-    /// (no capture, no restore) when this returns `None`.
-    pub fn get_command(&self, cli_path: &str) -> Option<Vec<String>> {
+    pub fn get_command(&self, cli_path: &str) -> Vec<String> {
         match self {
-            Platform::Linux(_) => Some(linux::get_command(cli_path)),
-            Platform::MacOS(_) => Some(macos::get_command(cli_path)),
-            Platform::Wsl2(_) | Platform::Windows(_) => None,
+            Platform::Linux(_) => linux::get_command(cli_path),
+            Platform::MacOS(_) => macos::get_command(cli_path),
+            Platform::Wsl2(_) => wsl2::get_command(cli_path),
+            Platform::Windows(_) => windows::get_command(cli_path),
         }
     }
 
@@ -390,22 +387,22 @@ mod tests {
     }
 
     #[test]
-    fn test_get_command() {
+    fn test_get_commands() {
         assert_eq!(
             Platform::Linux(Arch::X86_64).get_command("/path/im-switch"),
-            Some(vec!["/path/im-switch".to_string(), "get".to_string()])
+            vec!["/path/im-switch", "get"]
         );
         assert_eq!(
             Platform::MacOS(Arch::Aarch64).get_command("/path/im-switch"),
-            Some(vec!["/path/im-switch".to_string(), "get".to_string()])
+            vec!["/path/im-switch", "get"]
         );
         assert_eq!(
             Platform::Wsl2(Arch::X86_64).get_command("/path/im-switch.exe"),
-            None
+            vec!["/path/im-switch.exe", "ime", "get"]
         );
         assert_eq!(
             Platform::Windows(Arch::X86_64).get_command("/path/im-switch.exe"),
-            None
+            vec!["/path/im-switch.exe", "ime", "get"]
         );
     }
 
