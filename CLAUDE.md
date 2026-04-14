@@ -116,7 +116,7 @@ Focus determination:
 - Focused terminal pane from `PaneUpdate` (`PaneInfo.is_focused && !is_plugin`)
 - Floating vs tiled resolved via `TabInfo.are_floating_panes_visible`
 
-Windows/WSL2 use `ime get`/`ime enable`/`ime disable` subcommands instead of `get`/`set <name>`. The captured value (`enable`/`disable`) is passed directly to `switch_command` for restoration.
+Windows/WSL2 use `ime get`/`ime on`/`ime off` subcommands instead of `get`/`set <name>`. The captured value (`on`/`off`) is passed directly to `switch_command` for restoration.
 
 ### Permissions
 
@@ -153,7 +153,7 @@ plugin location="https://github.com/drop-stones/im-switch.zellij/releases/latest
 Platform-specific config keys:
 - `default_im` — Linux
 - `default_im_mac` — macOS
-- Windows/WSL2 — no config needed (always `ime disable`)
+- Windows/WSL2 — no config needed (always `ime off`)
 
 Custom IM commands (`get_im_command` / `set_im_command`):
 - Linux only; both must be specified together (ignored if only one is set)
