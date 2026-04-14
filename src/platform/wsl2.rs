@@ -12,10 +12,10 @@ pub fn cli_filename() -> &'static str {
 }
 
 pub fn default_im() -> &'static str {
-    "disable"
+    "off"
 }
 
-/// Windows switch command: `im-switch.exe ime <enable|disable>`
+/// Windows switch command: `im-switch.exe ime <on|off>`
 pub fn switch_command(cli_path: &str, im_value: &str) -> Vec<String> {
     vec![
         cli_path.to_string(),

@@ -66,7 +66,7 @@ impl Platform {
     /// Resolve the default IM value for non-base modes.
     ///
     /// - Linux/macOS: read from user config (`default_im`, `default_im_mac`)
-    /// - Windows/WSL2: always `"disable"` (IME is toggled, not named)
+    /// - Windows/WSL2: always `"off"` (IME is toggled, not named)
     pub fn resolve_default_im(
         &self,
         config: &std::collections::BTreeMap<String, String>,
@@ -322,14 +322,14 @@ mod tests {
             Platform::MacOS(Arch::Aarch64).resolve_default_im(&config),
             Some("com.apple.keylayout.ABC".to_string())
         );
-        // Windows/WSL2 always return "disable" regardless of config
+        // Windows/WSL2 always return "off" regardless of config
         assert_eq!(
             Platform::Wsl2(Arch::X86_64).resolve_default_im(&config),
-            Some("disable".to_string())
+            Some("off".to_string())
         );
         assert_eq!(
             Platform::Windows(Arch::X86_64).resolve_default_im(&config),
-            Some("disable".to_string())
+            Some("off".to_string())
         );
         // Linux without config returns None
         assert_eq!(
@@ -350,12 +350,12 @@ mod tests {
             vec!["/path/im-switch", "set", "com.apple.keylayout.ABC"]
         );
         assert_eq!(
-            Platform::Wsl2(Arch::X86_64).switch_command("/path/im-switch.exe", "disable"),
-            vec!["/path/im-switch.exe", "ime", "disable"]
+            Platform::Wsl2(Arch::X86_64).switch_command("/path/im-switch.exe", "off"),
+            vec!["/path/im-switch.exe", "ime", "off"]
         );
         assert_eq!(
-            Platform::Windows(Arch::X86_64).switch_command("/path/im-switch.exe", "disable"),
-            vec!["/path/im-switch.exe", "ime", "disable"]
+            Platform::Windows(Arch::X86_64).switch_command("/path/im-switch.exe", "off"),
+            vec!["/path/im-switch.exe", "ime", "off"]
         );
     }
 

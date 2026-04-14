@@ -12,7 +12,7 @@ pub const CMD_CHMOD: &str = "chmod";
 pub const CMD_SWITCH_IM: &str = "switch_im";
 pub const CMD_GET_IM: &str = "get_im";
 
-pub const REQUIRED_CLI_VERSION: &str = "0.1.0";
+pub const REQUIRED_CLI_VERSION: &str = "0.1.1";
 
 /// Create a context BTreeMap for run_command.
 pub fn make_context(cmd: &str) -> BTreeMap<String, String> {
