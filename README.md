@@ -35,6 +35,20 @@ The IM to switch to in non-base modes. The plugin auto-detects your platform and
 
 On Windows/WSL2, IME is automatically disabled in non-base modes (no configuration needed).
 
+### `get_im_command` / `set_im_command`
+
+Custom commands for querying and switching the IM (Linux only). When both are set, the plugin uses these commands instead of the built-in `im-switch` CLI, and the CLI auto-download is skipped.
+
+- `get_im_command` — runs as-is; stdout is treated as the current IM name
+- `set_im_command` — the IM name is appended as the last argument
+
+```kdl
+get_im_command "fcitx5-remote -n"
+set_im_command "fcitx5-remote -s"
+```
+
+Both must be specified together; if only one is set, it is ignored.
+
 ### `strategy`
 
 Controls how the plugin handles IM switching. Default: `"restore"`.

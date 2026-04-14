@@ -21,8 +21,8 @@ Background daemon plugin (`zellij-tile = "0.44.0"`). On mode change, executes IM
 
 ```
 zellij startup (layout load)
-  → load(): parse config (strategy, default_im), request permissions, subscribe to events
-  → PermissionRequestResult(Granted): hide_self(), start CLI setup
+  → load(): parse config (strategy, default_im, custom commands), request permissions, subscribe to events
+  → PermissionRequestResult(Granted): hide_self(), start CLI setup (or skip if custom commands set)
   → CLI setup complete: enter ready state
   → ModeUpdate / PaneUpdate / TabUpdate events: execute IM switching (only in ready state)
 ```
@@ -145,6 +145,8 @@ plugin location="https://github.com/drop-stones/im-switch.zellij/releases/latest
     default_im "keyboard-us"
     // strategy "restore"  // default: capture & restore IM per pane
     // strategy "fixed"    // always switch to default_im, no restore
+    // get_im_command "fcitx5-remote -n"  // custom get command (Linux only)
+    // set_im_command "fcitx5-remote -s"  // custom set command (Linux only)
 }
 ```
 
@@ -153,10 +155,16 @@ Platform-specific config keys:
 - `default_im_mac` — macOS
 - Windows/WSL2 — no config needed (always `ime disable`)
 
+Custom IM commands (`get_im_command` / `set_im_command`):
+- Linux only; both must be specified together (ignored if only one is set)
+- When set, the im-switch CLI auto-download is skipped
+- `get_im_command` runs as-is; stdout is the current IM name
+- `set_im_command` has the IM name appended as the last argument
+
 ## Source files
 
 - `src/main.rs` — Plugin state, event handling, reconcile state machine
-- `src/config.rs` — Configuration parsing (default_im, strategy)
+- `src/config.rs` — Configuration parsing (default_im, strategy, custom commands)
 - `src/cli.rs` — CLI download state machine, version management, command context constants
 - `src/platform/mod.rs` — Platform enum, detection, install dir resolution
 - `src/platform/linux.rs` — Linux-specific: musl download target, `set`/`get` commands
