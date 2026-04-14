@@ -37,6 +37,10 @@ struct State {
     strategy: Strategy,
     raw_config: BTreeMap<String, String>,
 
+    // Custom IM commands (Linux only, overrides im-switch CLI)
+    custom_get_command: Option<Vec<String>>,
+    custom_set_command: Option<Vec<String>>,
+
     // Mode tracking
     current_mode: InputMode,
     base_mode: InputMode,
@@ -67,6 +71,8 @@ impl Default for State {
             default_im: None,
             strategy: Strategy::default(),
             raw_config: BTreeMap::new(),
+            custom_get_command: None,
+            custom_set_command: None,
             current_mode: InputMode::Normal,
             base_mode: InputMode::Normal,
             mode_info: None,
@@ -133,13 +139,10 @@ impl State {
         if self.setup_phase != CliSetupPhase::Ready {
             return;
         }
-        let Some(platform) = &self.platform else {
-            return;
-        };
         let Some(im_value) = &self.default_im else {
             return;
         };
-        let cmd = platform.switch_command(&self.cli_path, im_value);
+        let cmd = self.build_set_command(im_value);
         let cmd_refs: Vec<&str> = cmd.iter().map(|s| s.as_str()).collect();
         run_command(&cmd_refs, cli::make_context(CMD_SWITCH_IM));
     }
@@ -206,11 +209,26 @@ impl State {
         }
     }
 
+    fn build_get_command(&self) -> Vec<String> {
+        if let Some(cmd) = &self.custom_get_command {
+            return cmd.clone();
+        }
+        let platform = self.platform.as_ref().unwrap();
+        platform.get_command(&self.cli_path)
+    }
+
+    fn build_set_command(&self, im_value: &str) -> Vec<String> {
+        if let Some(cmd) = &self.custom_set_command {
+            let mut full = cmd.clone();
+            full.push(im_value.to_string());
+            return full;
+        }
+        let platform = self.platform.as_ref().unwrap();
+        platform.switch_command(&self.cli_path, im_value)
+    }
+
     fn start_get(&mut self, pane: u32) {
-        let Some(platform) = &self.platform else {
-            return;
-        };
-        let cmd = platform.get_command(&self.cli_path);
+        let cmd = self.build_get_command();
         let cmd_refs: Vec<&str> = cmd.iter().map(|s| s.as_str()).collect();
         self.io_busy = true;
         self.get_target = Some(pane);
@@ -218,10 +236,7 @@ impl State {
     }
 
     fn start_set(&mut self, target: Committed, im_value: String) {
-        let Some(platform) = &self.platform else {
-            return;
-        };
-        let cmd = platform.switch_command(&self.cli_path, &im_value);
+        let cmd = self.build_set_command(&im_value);
         let cmd_refs: Vec<&str> = cmd.iter().map(|s| s.as_str()).collect();
         self.io_busy = true;
         self.set_target = Some(target);
@@ -233,6 +248,13 @@ impl State {
     // ============================================================
 
     fn start_setup(&mut self) {
+        // Custom commands bypass CLI setup entirely
+        if self.custom_get_command.is_some() && self.custom_set_command.is_some() {
+            self.default_im = config::parse_default_im(&self.raw_config, "");
+            self.become_ready();
+            return;
+        }
+
         self.setup_phase = CliSetupPhase::DetectingPlatform;
         run_command(
             &["uname", "-sm"],
@@ -400,7 +422,11 @@ impl State {
 
     fn become_ready(&mut self) {
         self.setup_phase = CliSetupPhase::Ready;
-        eprintln!("im-switch: ready (cli: {})", self.cli_path);
+        if self.custom_get_command.is_some() {
+            eprintln!("im-switch: ready (custom commands)");
+        } else {
+            eprintln!("im-switch: ready (cli: {})", self.cli_path);
+        }
 
         match self.strategy {
             Strategy::Fixed => {
@@ -509,6 +535,10 @@ register_plugin!(State);
 impl ZellijPlugin for State {
     fn load(&mut self, configuration: BTreeMap<String, String>) {
         self.strategy = config::parse_strategy(&configuration);
+        if let Some((get_cmd, set_cmd)) = config::parse_custom_commands(&configuration) {
+            self.custom_get_command = Some(get_cmd);
+            self.custom_set_command = Some(set_cmd);
+        }
         self.raw_config = configuration;
 
         request_permission(&[
