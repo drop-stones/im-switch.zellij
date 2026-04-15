@@ -21,11 +21,11 @@ pub fn make_context(cmd: &str) -> BTreeMap<String, String> {
     ctx
 }
 
-/// Build the download URL for a given target triple.
-pub fn download_url(target: &str) -> String {
+/// Build the download URL for a given target triple and version.
+pub fn download_url(target: &str, version: &str) -> String {
     format!(
-        "https://github.com/drop-stones/im-switch/releases/latest/download/im-switch-{}.tar.gz",
-        target
+        "https://github.com/drop-stones/im-switch/releases/download/v{}/im-switch-{}.tar.gz",
+        version, target
     )
 }
 
@@ -108,12 +108,12 @@ mod tests {
     #[test]
     fn test_download_url() {
         assert_eq!(
-            download_url("x86_64-unknown-linux-gnu"),
-            "https://github.com/drop-stones/im-switch/releases/latest/download/im-switch-x86_64-unknown-linux-gnu.tar.gz"
+            download_url("x86_64-unknown-linux-gnu", "0.1.1"),
+            "https://github.com/drop-stones/im-switch/releases/download/v0.1.1/im-switch-x86_64-unknown-linux-gnu.tar.gz"
         );
         assert_eq!(
-            download_url("x86_64-pc-windows-msvc"),
-            "https://github.com/drop-stones/im-switch/releases/latest/download/im-switch-x86_64-pc-windows-msvc.tar.gz"
+            download_url("x86_64-pc-windows-msvc", "0.1.1"),
+            "https://github.com/drop-stones/im-switch/releases/download/v0.1.1/im-switch-x86_64-pc-windows-msvc.tar.gz"
         );
     }
 

@@ -371,7 +371,7 @@ impl State {
             return;
         }
         let target = self.platform.as_ref().unwrap().download_target();
-        let url = cli::download_url(target);
+        let url = cli::download_url(target, REQUIRED_CLI_VERSION);
         let archive = format!("{}/im-switch.tar.gz", self.install_dir);
         self.setup_phase = CliSetupPhase::Downloading;
         run_command(
