@@ -4,6 +4,7 @@ pub const CMD_KEY: &str = "im_switch_cmd";
 
 pub const CMD_DETECT_PLATFORM: &str = "detect_platform";
 pub const CMD_RESOLVE_HOME: &str = "resolve_home";
+pub const CMD_RESOLVE_WIN_DATA_DIR: &str = "resolve_win_data_dir";
 pub const CMD_CHECK_VERSION: &str = "check_version";
 pub const CMD_MKDIR: &str = "mkdir";
 pub const CMD_DOWNLOAD: &str = "download";
@@ -11,6 +12,7 @@ pub const CMD_EXTRACT: &str = "extract";
 pub const CMD_CHMOD: &str = "chmod";
 pub const CMD_SWITCH_IM: &str = "switch_im";
 pub const CMD_GET_IM: &str = "get_im";
+pub const CMD_START_DAEMON: &str = "start_daemon";
 
 pub const REQUIRED_CLI_VERSION: &str = "0.1.1";
 
@@ -75,6 +77,7 @@ pub enum CliSetupPhase {
     Idle,
     DetectingPlatform,
     ResolvingHome,
+    ResolvingWinDataDir,
     CheckingVersion,
     CreatingDirectory,
     Downloading,

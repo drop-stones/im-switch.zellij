@@ -7,6 +7,53 @@ use crate::config;
 
 const UNIX_INSTALL_DIR_SUFFIX: &str = ".local/share/im-switch.zellij";
 
+/// Subdirectory under the data dir where binaries are installed.
+const INSTALL_SUBDIR: &str = "im-switch.zellij";
+
+/// Filename of the native Linux client used on WSL2 fast path (no `.exe`).
+pub const LINUX_CLIENT_FILENAME: &str = "im-switch";
+
+/// Command (WSL2 only) that resolves the Windows-side data directory and prints
+/// it as a WSL path. Prefers the Windows `%XDG_DATA_HOME%`, falls back to
+/// `%LOCALAPPDATA%`, and converts the result with `wslpath -u`. See
+/// `docs/wsl2-ipc-design.md` §6 in the im-switch repo.
+///
+/// `cmd.exe` is looked up on `PATH` first, then at the standard interop path —
+/// zellij's `run_command` runs with a minimal `PATH` that may not include the
+/// Windows interop directory. Only a real `X:\...` value is accepted; on failure
+/// the command prints nothing so the caller can detect it.
+pub fn win_data_dir_command() -> Vec<String> {
+    vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        r#"get() { for c in cmd.exe /mnt/c/Windows/System32/cmd.exe; do v=$("$c" /c echo "$1" 2>/dev/null | tr -d '\r'); case "$v" in [A-Za-z]:\\*) printf '%s' "$v"; return;; esac; done; }; b=$(get %XDG_DATA_HOME%); [ -z "$b" ] && b=$(get %LOCALAPPDATA%); [ -n "$b" ] && wslpath -u "$b""#.to_string(),
+    ]
+}
+
+/// Command (WSL2 fast path) that starts the Windows server daemon detached so it
+/// outlives the launching shell, returning immediately. `setsid` (a new session)
+/// is required — `nohup` does not keep a WSL interop process alive after the
+/// shell exits.
+pub fn start_daemon_command(server_path: &str) -> Vec<String> {
+    vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        format!("setsid '{server_path}' serve >/dev/null 2>&1 </dev/null &"),
+    ]
+}
+
+/// Build the Windows server executable path from the resolved data-dir base
+/// (a WSL path like `/mnt/c/Users/<user>/.local/share`).
+pub fn windows_server_path(data_dir_base: &str) -> Option<String> {
+    let base = data_dir_base.trim().trim_end_matches('/');
+    // Must be an absolute WSL path. Guards against `wslpath -u ""` returning
+    // "." when resolution failed, which would yield a bogus relative path.
+    if base.is_empty() || !base.starts_with('/') {
+        return None;
+    }
+    Some(format!("{base}/{INSTALL_SUBDIR}/im-switch.exe"))
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Arch {
     X86_64,
@@ -404,6 +451,24 @@ mod tests {
             Platform::Windows(Arch::X86_64).get_command("/path/im-switch.exe"),
             vec!["/path/im-switch.exe", "ime", "get"]
         );
+    }
+
+    #[test]
+    fn test_windows_server_path() {
+        assert_eq!(
+            windows_server_path("/mnt/c/Users/me/.local/share"),
+            Some("/mnt/c/Users/me/.local/share/im-switch.zellij/im-switch.exe".to_string())
+        );
+        // Trailing newline/slash are trimmed.
+        assert_eq!(
+            windows_server_path("/mnt/c/Users/me/AppData/Local/\n"),
+            Some("/mnt/c/Users/me/AppData/Local/im-switch.zellij/im-switch.exe".to_string())
+        );
+        assert_eq!(windows_server_path(""), None);
+        assert_eq!(windows_server_path("  \n"), None);
+        // Non-absolute (e.g. `wslpath -u ""` -> ".") is rejected.
+        assert_eq!(windows_server_path("."), None);
+        assert_eq!(windows_server_path("relative/path"), None);
     }
 
     #[test]

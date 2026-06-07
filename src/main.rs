@@ -7,7 +7,8 @@ use zellij_tile::prelude::*;
 
 use cli::{
     CliSetupPhase, CMD_CHECK_VERSION, CMD_CHMOD, CMD_DETECT_PLATFORM, CMD_DOWNLOAD, CMD_EXTRACT,
-    CMD_GET_IM, CMD_KEY, CMD_MKDIR, CMD_RESOLVE_HOME, CMD_SWITCH_IM, REQUIRED_CLI_VERSION,
+    CMD_GET_IM, CMD_KEY, CMD_MKDIR, CMD_RESOLVE_HOME, CMD_RESOLVE_WIN_DATA_DIR, CMD_START_DAEMON,
+    CMD_SWITCH_IM, REQUIRED_CLI_VERSION,
 };
 use config::Strategy;
 use platform::{InstallDirResolution, Platform};
@@ -36,6 +37,11 @@ struct State {
     default_im: Option<String>,
     strategy: Strategy,
     wsl2_server: bool,
+    /// WSL2 fast path: resolved path to the Windows server `im-switch.exe`.
+    windows_server_path: String,
+    /// WSL2 fast path: set once the daemon has been started and the path is
+    /// active. Gates IME actions (suppressed in fast-path mode until set).
+    fast_path_ready: bool,
     raw_config: BTreeMap<String, String>,
 
     // Custom IM commands (Linux only, overrides im-switch CLI)
@@ -72,6 +78,8 @@ impl Default for State {
             default_im: None,
             strategy: Strategy::default(),
             wsl2_server: false,
+            windows_server_path: String::new(),
+            fast_path_ready: false,
             raw_config: BTreeMap::new(),
             custom_get_command: None,
             custom_set_command: None,
@@ -102,6 +110,19 @@ impl State {
 
     fn in_base_mode(&self) -> bool {
         self.current_mode == self.base_mode
+    }
+
+    /// Whether the WSL2 IPC fast path is in use (opted in via config and
+    /// running on WSL2).
+    fn is_fast_path(&self) -> bool {
+        self.wsl2_server && matches!(self.platform, Some(Platform::Wsl2(_)))
+    }
+
+    /// Whether IME actions may run now. In fast-path mode they are suppressed
+    /// until the daemon is confirmed reachable (probe wired in a later step).
+    fn ime_ready(&self) -> bool {
+        self.setup_phase == CliSetupPhase::Ready
+            && (!self.is_fast_path() || self.fast_path_ready)
     }
 
     fn crosses_base_boundary(&self, old_mode: InputMode, new_mode: InputMode) -> bool {
@@ -138,7 +159,7 @@ impl State {
     // ============================================================
 
     fn fixed_switch_to_default(&self) {
-        if self.setup_phase != CliSetupPhase::Ready {
+        if !self.ime_ready() {
             return;
         }
         let Some(im_value) = &self.default_im else {
@@ -164,7 +185,7 @@ impl State {
     }
 
     fn reconcile(&mut self) {
-        if self.setup_phase != CliSetupPhase::Ready {
+        if !self.ime_ready() {
             return;
         }
         if self.io_busy {
@@ -215,6 +236,15 @@ impl State {
         if let Some(cmd) = &self.custom_get_command {
             return cmd.clone();
         }
+        if self.is_fast_path() {
+            // Forward to the daemon: `<linux-client> --remote ime get`.
+            return vec![
+                self.cli_path.clone(),
+                "--remote".to_string(),
+                "ime".to_string(),
+                "get".to_string(),
+            ];
+        }
         let platform = self.platform.as_ref().unwrap();
         platform.get_command(&self.cli_path)
     }
@@ -224,6 +254,15 @@ impl State {
             let mut full = cmd.clone();
             full.push(im_value.to_string());
             return full;
+        }
+        if self.is_fast_path() {
+            // Forward to the daemon: `<linux-client> --remote ime <on|off>`.
+            return vec![
+                self.cli_path.clone(),
+                "--remote".to_string(),
+                "ime".to_string(),
+                im_value.to_string(),
+            ];
         }
         let platform = self.platform.as_ref().unwrap();
         platform.switch_command(&self.cli_path, im_value)
@@ -265,8 +304,14 @@ impl State {
     }
 
     fn check_version(&mut self) {
-        let platform = self.platform.as_ref().unwrap();
-        self.cli_path = format!("{}/{}", self.install_dir, platform.cli_filename());
+        // Fast path queries the native Linux client (no `.exe`); otherwise the
+        // platform's own CLI binary.
+        let filename = if self.is_fast_path() {
+            platform::LINUX_CLIENT_FILENAME
+        } else {
+            self.platform.as_ref().unwrap().cli_filename()
+        };
+        self.cli_path = format!("{}/{}", self.install_dir, filename);
 
         self.setup_phase = CliSetupPhase::CheckingVersion;
         run_command(
@@ -297,6 +342,7 @@ impl State {
         match cmd.as_str() {
             CMD_DETECT_PLATFORM => self.handle_detect_platform(exit_code, stdout),
             CMD_RESOLVE_HOME => self.handle_resolve_home(exit_code, stdout),
+            CMD_RESOLVE_WIN_DATA_DIR => self.handle_resolve_win_data_dir(exit_code, stdout),
             CMD_CHECK_VERSION => self.handle_check_version(exit_code, stdout),
             CMD_MKDIR => self.handle_mkdir(exit_code),
             CMD_DOWNLOAD => self.handle_download(exit_code, stderr),
@@ -347,6 +393,35 @@ impl State {
             return;
         };
         self.install_dir = dir;
+        if self.is_fast_path() {
+            self.resolve_win_data_dir();
+        } else {
+            self.check_version();
+        }
+    }
+
+    /// WSL2 fast path: resolve the Windows-side data dir (where the server
+    /// `im-switch.exe` lives) before checking the Linux client version.
+    fn resolve_win_data_dir(&mut self) {
+        self.setup_phase = CliSetupPhase::ResolvingWinDataDir;
+        let cmd = platform::win_data_dir_command();
+        let cmd_refs: Vec<&str> = cmd.iter().map(|s| s.as_str()).collect();
+        run_command(&cmd_refs, cli::make_context(CMD_RESOLVE_WIN_DATA_DIR));
+    }
+
+    fn handle_resolve_win_data_dir(&mut self, exit_code: Option<i32>, stdout: &[u8]) {
+        if exit_code != Some(0) {
+            eprintln!("im-switch: failed to resolve Windows data directory");
+            self.setup_phase = CliSetupPhase::Failed;
+            return;
+        }
+        let output = std::str::from_utf8(stdout).unwrap_or("");
+        let Some(server_path) = platform::windows_server_path(output) else {
+            eprintln!("im-switch: Windows data directory is empty");
+            self.setup_phase = CliSetupPhase::Failed;
+            return;
+        };
+        self.windows_server_path = server_path;
         self.check_version();
     }
 
@@ -362,6 +437,17 @@ impl State {
                     version.0, version.1, version.2, REQUIRED_CLI_VERSION
                 );
             }
+        }
+        // Fast path does not yet auto-download its two binaries (deferred);
+        // for now the user pre-places them. Fail clearly instead of running the
+        // single-binary download flow, which would install the wrong layout.
+        if self.is_fast_path() {
+            eprintln!(
+                "im-switch: fast path client not found or too old at {} (auto-download not yet implemented; pre-place the binary)",
+                self.cli_path
+            );
+            self.setup_phase = CliSetupPhase::Failed;
+            return;
         }
         self.start_download();
     }
@@ -422,12 +508,30 @@ impl State {
         self.become_ready();
     }
 
+    /// WSL2 fast path: start the Windows server daemon detached (fire-and-forget).
+    /// Returns immediately; the daemon outlives this shell (see `setsid` in
+    /// `start_daemon_command`). A second start is harmless (port singleton).
+    fn start_daemon(&self) {
+        let cmd = platform::start_daemon_command(&self.windows_server_path);
+        let cmd_refs: Vec<&str> = cmd.iter().map(|s| s.as_str()).collect();
+        run_command(&cmd_refs, cli::make_context(CMD_START_DAEMON));
+    }
+
     fn become_ready(&mut self) {
         self.setup_phase = CliSetupPhase::Ready;
         if self.custom_get_command.is_some() {
             eprintln!("im-switch: ready (custom commands)");
         } else {
             eprintln!("im-switch: ready (cli: {})", self.cli_path);
+        }
+        if self.is_fast_path() {
+            eprintln!(
+                "im-switch: wsl2 fast path active (client: {}, server: {})",
+                self.cli_path, self.windows_server_path
+            );
+            // Pre-warm the daemon (fire-and-forget); switches use `--remote`.
+            self.start_daemon();
+            self.fast_path_ready = true;
         }
 
         match self.strategy {
