@@ -24,14 +24,15 @@ pub const CMD_FALLBACK_KEY: &str = "fallback";
 /// unreachable). Mirrors `EXIT_TRANSPORT` in the im-switch crate's client.
 pub const EXIT_TRANSPORT: i32 = 2;
 
-/// Decide whether a fast-path IME command result warrants falling back to the
-/// direct `.exe`.
+/// Decide whether an IME command result warrants running its fallback command.
 ///
-/// Only a transport failure (exit 2 = daemon unreachable) from a non-fallback
-/// fast-path command qualifies. This makes the `--remote` call double as its
-/// own reachability probe: no separate probe step is needed.
-pub fn wants_fallback(is_fast_path: bool, exit_code: Option<i32>, already_fallback: bool) -> bool {
-    is_fast_path && exit_code == Some(EXIT_TRANSPORT) && !already_fallback
+/// Only a transport failure (exit 2 = daemon unreachable) from a command that is
+/// not itself already a fallback qualifies. This is platform-agnostic: the
+/// caller additionally requires that a fallback command was actually provided.
+/// It makes the primary call double as its own reachability probe — no separate
+/// probe step is needed.
+pub fn wants_fallback(exit_code: Option<i32>, already_fallback: bool) -> bool {
+    exit_code == Some(EXIT_TRANSPORT) && !already_fallback
 }
 
 /// Create a context BTreeMap for run_command.
@@ -146,15 +147,13 @@ mod tests {
 
     #[test]
     fn test_wants_fallback() {
-        // Transport failure on a fast-path command: fall back.
-        assert!(wants_fallback(true, Some(2), false));
+        // Transport failure on a non-fallback command: fall back.
+        assert!(wants_fallback(Some(2), false));
         // Already a fallback retry: do not loop.
-        assert!(!wants_fallback(true, Some(2), true));
-        // Not fast path: never fall back.
-        assert!(!wants_fallback(false, Some(2), false));
+        assert!(!wants_fallback(Some(2), true));
         // Other exit codes are real results, not transport failures.
-        assert!(!wants_fallback(true, Some(0), false));
-        assert!(!wants_fallback(true, Some(1), false));
-        assert!(!wants_fallback(true, None, false));
+        assert!(!wants_fallback(Some(0), false));
+        assert!(!wants_fallback(Some(1), false));
+        assert!(!wants_fallback(None, false));
     }
 }

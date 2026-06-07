@@ -1,3 +1,4 @@
+mod backend;
 mod cli;
 mod config;
 mod platform;
@@ -5,6 +6,7 @@ mod platform;
 use std::collections::BTreeMap;
 use zellij_tile::prelude::*;
 
+use backend::Backend;
 use cli::{
     CliSetupPhase, CMD_CHECK_VERSION, CMD_CHMOD, CMD_DETECT_PLATFORM, CMD_DOWNLOAD, CMD_EXTRACT,
     CMD_FALLBACK_KEY, CMD_GET_IM, CMD_KEY, CMD_MKDIR, CMD_RESOLVE_HOME, CMD_RESOLVE_WIN_DATA_DIR,
@@ -39,12 +41,11 @@ struct State {
     wsl2_server: bool,
     /// WSL2 fast path: resolved path to the Windows server `im-switch.exe`.
     windows_server_path: String,
-    /// WSL2 fast path: set once the daemon has been started and the path is
-    /// active. Gates IME actions (suppressed in fast-path mode until set).
-    fast_path_ready: bool,
-    /// WSL2 fast path: the direct `.exe` command equivalent to the in-flight
-    /// `--remote` IME command, used to retry if the daemon is unreachable.
-    fallback_cmd: Option<Vec<String>>,
+    /// How IME get/set is executed; resolved at `become_ready`.
+    backend: Option<Backend>,
+    /// Fallback command for the in-flight IME operation, run if the primary
+    /// fails with a transport error. Generic: set from the backend's command.
+    pending_fallback: Option<Vec<String>>,
     raw_config: BTreeMap<String, String>,
 
     // Custom IM commands (Linux only, overrides im-switch CLI)
@@ -82,8 +83,8 @@ impl Default for State {
             strategy: Strategy::default(),
             wsl2_server: false,
             windows_server_path: String::new(),
-            fast_path_ready: false,
-            fallback_cmd: None,
+            backend: None,
+            pending_fallback: None,
             raw_config: BTreeMap::new(),
             custom_get_command: None,
             custom_set_command: None,
@@ -122,12 +123,10 @@ impl State {
         self.wsl2_server && matches!(self.platform, Some(Platform::Wsl2(_)))
     }
 
-    /// Whether IME actions may run now. In fast-path mode this also requires
-    /// the daemon launch to have been kicked off (in `become_ready`); an
-    /// unreachable daemon is handled reactively via fallback, not a probe.
+    /// Whether IME actions may run now. Once ready, the backend is resolved and
+    /// any unreachable daemon is handled reactively via the command fallback.
     fn ime_ready(&self) -> bool {
         self.setup_phase == CliSetupPhase::Ready
-            && (!self.is_fast_path() || self.fast_path_ready)
     }
 
     fn crosses_base_boundary(&self, old_mode: InputMode, new_mode: InputMode) -> bool {
@@ -170,12 +169,25 @@ impl State {
         let Some(im_value) = self.default_im.clone() else {
             return;
         };
-        let cmd = self.build_set_command(&im_value);
-        self.fallback_cmd = self
-            .is_fast_path()
-            .then(|| self.build_set_command_direct(&im_value));
-        let cmd_refs: Vec<&str> = cmd.iter().map(|s| s.as_str()).collect();
+        self.run_apply(&im_value);
+    }
+
+    /// Dispatch a "set IME to `value`" command via the backend, stashing its
+    /// fallback for the generic transport-failure retry.
+    fn run_apply(&mut self, value: &str) {
+        let cmd = self.backend.as_ref().expect("backend ready").apply_im(value);
+        self.pending_fallback = cmd.fallback;
+        let cmd_refs: Vec<&str> = cmd.primary.iter().map(|s| s.as_str()).collect();
         run_command(&cmd_refs, cli::make_context(CMD_SWITCH_IM));
+    }
+
+    /// Dispatch a "read current IME" command via the backend, stashing its
+    /// fallback for the generic transport-failure retry.
+    fn run_read(&mut self) {
+        let cmd = self.backend.as_ref().expect("backend ready").read_im();
+        self.pending_fallback = cmd.fallback;
+        let cmd_refs: Vec<&str> = cmd.primary.iter().map(|s| s.as_str()).collect();
+        run_command(&cmd_refs, cli::make_context(CMD_GET_IM));
     }
 
     // ============================================================
@@ -240,78 +252,16 @@ impl State {
         }
     }
 
-    fn build_get_command(&self) -> Vec<String> {
-        if let Some(cmd) = &self.custom_get_command {
-            return cmd.clone();
-        }
-        if self.is_fast_path() {
-            // Forward to the daemon: `<linux-client> --remote ime get`.
-            return vec![
-                self.cli_path.clone(),
-                "--remote".to_string(),
-                "ime".to_string(),
-                "get".to_string(),
-            ];
-        }
-        let platform = self.platform.as_ref().unwrap();
-        platform.get_command(&self.cli_path)
-    }
-
-    fn build_set_command(&self, im_value: &str) -> Vec<String> {
-        if let Some(cmd) = &self.custom_set_command {
-            let mut full = cmd.clone();
-            full.push(im_value.to_string());
-            return full;
-        }
-        if self.is_fast_path() {
-            // Forward to the daemon: `<linux-client> --remote ime <on|off>`.
-            return vec![
-                self.cli_path.clone(),
-                "--remote".to_string(),
-                "ime".to_string(),
-                im_value.to_string(),
-            ];
-        }
-        let platform = self.platform.as_ref().unwrap();
-        platform.switch_command(&self.cli_path, im_value)
-    }
-
-    /// WSL2 fast-path fallback: query the IME by invoking the Windows server
-    /// `.exe` directly (slow but reliable), bypassing the daemon.
-    fn build_get_command_direct(&self) -> Vec<String> {
-        self.platform
-            .as_ref()
-            .unwrap()
-            .get_command(&self.windows_server_path)
-    }
-
-    /// WSL2 fast-path fallback: set the IME by invoking the Windows server
-    /// `.exe` directly (slow but reliable), bypassing the daemon.
-    fn build_set_command_direct(&self, im_value: &str) -> Vec<String> {
-        self.platform
-            .as_ref()
-            .unwrap()
-            .switch_command(&self.windows_server_path, im_value)
-    }
-
     fn start_get(&mut self, pane: u32) {
-        let cmd = self.build_get_command();
-        self.fallback_cmd = self.is_fast_path().then(|| self.build_get_command_direct());
-        let cmd_refs: Vec<&str> = cmd.iter().map(|s| s.as_str()).collect();
         self.io_busy = true;
         self.get_target = Some(pane);
-        run_command(&cmd_refs, cli::make_context(CMD_GET_IM));
+        self.run_read();
     }
 
     fn start_set(&mut self, target: Committed, im_value: String) {
-        let cmd = self.build_set_command(&im_value);
-        self.fallback_cmd = self
-            .is_fast_path()
-            .then(|| self.build_set_command_direct(&im_value));
-        let cmd_refs: Vec<&str> = cmd.iter().map(|s| s.as_str()).collect();
         self.io_busy = true;
         self.set_target = Some(target);
-        run_command(&cmd_refs, cli::make_context(CMD_SWITCH_IM));
+        self.run_apply(&im_value);
     }
 
     // ============================================================
@@ -546,22 +496,32 @@ impl State {
         self.become_ready();
     }
 
-    /// WSL2 fast path: start the Windows server daemon detached (fire-and-forget).
-    /// Returns immediately; the daemon outlives this shell (see `setsid` in
-    /// `start_daemon_command`). A second start is harmless (port singleton).
-    fn start_daemon(&self) {
-        let cmd = platform::start_daemon_command(&self.windows_server_path);
-        let cmd_refs: Vec<&str> = cmd.iter().map(|s| s.as_str()).collect();
-        run_command(&cmd_refs, cli::make_context(CMD_START_DAEMON));
+    /// Construct the execution backend from the resolved setup state.
+    fn build_backend(&self) -> Backend {
+        if let (Some(get), Some(set)) = (&self.custom_get_command, &self.custom_set_command) {
+            return Backend::Custom {
+                get: get.clone(),
+                set: set.clone(),
+            };
+        }
+        if self.is_fast_path() {
+            return Backend::Wsl2Fast {
+                client_path: self.cli_path.clone(),
+                server_path: self.windows_server_path.clone(),
+            };
+        }
+        Backend::Direct {
+            platform: self.platform.clone().expect("platform detected"),
+            cli_path: self.cli_path.clone(),
+        }
     }
 
-    /// WSL2 fast path: if a `--remote` IME command reported transport failure
-    /// (daemon unreachable), re-run the same operation against the Windows
-    /// server `.exe` directly and respawn the daemon for next time.
+    /// If the in-flight IME command failed with a transport error (exit 2) and a
+    /// fallback was provided, run the fallback once instead of the normal result
+    /// handler. Generic: knows nothing about the daemon or `--remote`.
     ///
-    /// Returns true when a fallback command was issued, in which case the
-    /// caller must skip the normal result handler — the retried command's
-    /// result (marked with `CMD_FALLBACK_KEY`) will be handled when it arrives.
+    /// Returns true when a fallback was issued — its result (marked with
+    /// `CMD_FALLBACK_KEY`) is handled normally when it arrives.
     fn try_fallback(
         &mut self,
         cmd: &str,
@@ -569,15 +529,14 @@ impl State {
         context: &BTreeMap<String, String>,
     ) -> bool {
         let already = context.contains_key(CMD_FALLBACK_KEY);
-        if !cli::wants_fallback(self.is_fast_path(), exit_code, already) {
+        if !cli::wants_fallback(exit_code, already) {
             return false;
         }
-        let Some(direct) = self.fallback_cmd.take() else {
+        let Some(fallback) = self.pending_fallback.take() else {
             return false;
         };
-        eprintln!("im-switch: daemon unreachable, using direct .exe and restarting daemon");
-        self.start_daemon();
-        let cmd_refs: Vec<&str> = direct.iter().map(|s| s.as_str()).collect();
+        eprintln!("im-switch: primary command unreachable, retrying via fallback");
+        let cmd_refs: Vec<&str> = fallback.iter().map(|s| s.as_str()).collect();
         let mut ctx = cli::make_context(cmd);
         ctx.insert(CMD_FALLBACK_KEY.to_string(), "1".to_string());
         run_command(&cmd_refs, ctx);
@@ -586,19 +545,24 @@ impl State {
 
     fn become_ready(&mut self) {
         self.setup_phase = CliSetupPhase::Ready;
+        let backend = self.build_backend();
+
+        // Run the backend's one-time warm-up (e.g. start the WSL2 daemon).
+        if let Some(cmd) = backend.warmup() {
+            let cmd_refs: Vec<&str> = cmd.iter().map(|s| s.as_str()).collect();
+            run_command(&cmd_refs, cli::make_context(CMD_START_DAEMON));
+        }
+        self.backend = Some(backend);
+
         if self.custom_get_command.is_some() {
             eprintln!("im-switch: ready (custom commands)");
-        } else {
-            eprintln!("im-switch: ready (cli: {})", self.cli_path);
-        }
-        if self.is_fast_path() {
+        } else if self.is_fast_path() {
             eprintln!(
-                "im-switch: wsl2 fast path active (client: {}, server: {})",
+                "im-switch: ready (wsl2 fast path; client: {}, server: {})",
                 self.cli_path, self.windows_server_path
             );
-            // Pre-warm the daemon (fire-and-forget); switches use `--remote`.
-            self.start_daemon();
-            self.fast_path_ready = true;
+        } else {
+            eprintln!("im-switch: ready (cli: {})", self.cli_path);
         }
 
         match self.strategy {
