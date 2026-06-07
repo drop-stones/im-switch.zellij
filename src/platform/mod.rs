@@ -28,12 +28,12 @@ pub fn start_daemon_command(server_path: &str) -> Vec<String> {
 }
 
 /// WSL2 fast-path primary command: forward `ime <arg>` to the daemon via the
-/// native Linux client (`<client> --remote ime <arg>`). `arg` is `get` or an
+/// native Linux client (`<client> remote ime <arg>`). `arg` is `get` or an
 /// IME value such as `on`/`off`.
 pub fn wsl2_remote_command(client_path: &str, arg: &str) -> Vec<String> {
     vec![
         client_path.to_string(),
-        "--remote".to_string(),
+        "remote".to_string(),
         "ime".to_string(),
         arg.to_string(),
     ]

@@ -132,7 +132,7 @@ mod tests {
             server_path: "/mnt/c/s/im-switch.exe".to_string(),
         };
         let set = b.apply_im("off");
-        assert_eq!(set.primary, vec!["/c/im-switch", "--remote", "ime", "off"]);
+        assert_eq!(set.primary, vec!["/c/im-switch", "remote", "ime", "off"]);
         let fb = set.fallback.expect("fast path has a fallback");
         assert_eq!(fb[0], "sh");
         assert!(fb[2].contains("setsid '/mnt/c/s/im-switch.exe' serve"));
@@ -140,7 +140,7 @@ mod tests {
         assert!(b.warmup().is_some());
 
         let get = b.read_im();
-        assert_eq!(get.primary, vec!["/c/im-switch", "--remote", "ime", "get"]);
+        assert_eq!(get.primary, vec!["/c/im-switch", "remote", "ime", "get"]);
         assert!(get.fallback.unwrap()[2].contains("ime get"));
     }
 }
