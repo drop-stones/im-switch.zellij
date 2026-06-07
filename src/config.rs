@@ -4,6 +4,7 @@ const CONFIG_KEY_PREFIX: &str = "default_im";
 const CONFIG_KEY_STRATEGY: &str = "strategy";
 const CONFIG_KEY_GET_IM_CMD: &str = "get_im_command";
 const CONFIG_KEY_SET_IM_CMD: &str = "set_im_command";
+const CONFIG_KEY_WSL2_SERVER: &str = "wsl2_server";
 
 /// Switching strategy for input method changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +60,15 @@ pub fn parse_strategy(config: &BTreeMap<String, String>) -> Strategy {
         Some("fixed") => Strategy::Fixed,
         _ => Strategy::Restore,
     }
+}
+
+/// Parse whether the WSL2 IPC fast path (loopback daemon) is opted into.
+///
+/// Only meaningful on WSL2 with mirrored networking; the plugin still verifies
+/// reachability at runtime and falls back to direct invocation if unavailable.
+/// Defaults to `false` (disabled) when unset or not exactly `"true"`.
+pub fn parse_wsl2_server(config: &BTreeMap<String, String>) -> bool {
+    config.get(CONFIG_KEY_WSL2_SERVER).map(|s| s.as_str()) == Some("true")
 }
 
 #[cfg(test)]
@@ -167,5 +177,32 @@ mod tests {
         config.insert("get_im_command".to_string(), "".to_string());
         config.insert("set_im_command".to_string(), "fcitx5-remote -s".to_string());
         assert_eq!(parse_custom_commands(&config), None);
+    }
+
+    #[test]
+    fn test_parse_wsl2_server_default_false() {
+        let config = BTreeMap::new();
+        assert!(!parse_wsl2_server(&config));
+    }
+
+    #[test]
+    fn test_parse_wsl2_server_true() {
+        let mut config = BTreeMap::new();
+        config.insert("wsl2_server".to_string(), "true".to_string());
+        assert!(parse_wsl2_server(&config));
+    }
+
+    #[test]
+    fn test_parse_wsl2_server_false() {
+        let mut config = BTreeMap::new();
+        config.insert("wsl2_server".to_string(), "false".to_string());
+        assert!(!parse_wsl2_server(&config));
+    }
+
+    #[test]
+    fn test_parse_wsl2_server_unrecognized_is_false() {
+        let mut config = BTreeMap::new();
+        config.insert("wsl2_server".to_string(), "yes".to_string());
+        assert!(!parse_wsl2_server(&config));
     }
 }

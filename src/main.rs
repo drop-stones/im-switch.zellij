@@ -35,6 +35,7 @@ struct State {
     cli_path: String,
     default_im: Option<String>,
     strategy: Strategy,
+    wsl2_server: bool,
     raw_config: BTreeMap<String, String>,
 
     // Custom IM commands (Linux only, overrides im-switch CLI)
@@ -70,6 +71,7 @@ impl Default for State {
             cli_path: String::new(),
             default_im: None,
             strategy: Strategy::default(),
+            wsl2_server: false,
             raw_config: BTreeMap::new(),
             custom_get_command: None,
             custom_set_command: None,
@@ -535,6 +537,7 @@ register_plugin!(State);
 impl ZellijPlugin for State {
     fn load(&mut self, configuration: BTreeMap<String, String>) {
         self.strategy = config::parse_strategy(&configuration);
+        self.wsl2_server = config::parse_wsl2_server(&configuration);
         if let Some((get_cmd, set_cmd)) = config::parse_custom_commands(&configuration) {
             self.custom_get_command = Some(get_cmd);
             self.custom_set_command = Some(set_cmd);
