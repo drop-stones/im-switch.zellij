@@ -13,7 +13,7 @@ pub const CMD_SWITCH_IM: &str = "switch_im";
 pub const CMD_GET_IM: &str = "get_im";
 pub const CMD_START_DAEMON: &str = "start_daemon";
 
-pub const REQUIRED_CLI_VERSION: &str = "0.1.1";
+pub const REQUIRED_CLI_VERSION: &str = "0.2.0";
 
 /// Context-map key marking an IME command as a fallback retry, so a second
 /// transport failure does not loop back into another fallback.
