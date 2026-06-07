@@ -42,6 +42,33 @@ pub fn start_daemon_command(server_path: &str) -> Vec<String> {
     ]
 }
 
+/// WSL2 fast-path primary command: forward `ime <arg>` to the daemon via the
+/// native Linux client (`<client> --remote ime <arg>`). `arg` is `get` or an
+/// IME value such as `on`/`off`.
+pub fn wsl2_remote_command(client_path: &str, arg: &str) -> Vec<String> {
+    vec![
+        client_path.to_string(),
+        "--remote".to_string(),
+        "ime".to_string(),
+        arg.to_string(),
+    ]
+}
+
+/// WSL2 fast-path fallback: run the Windows server `.exe` directly AND restart
+/// the daemon detached, in one self-contained command, so the daemon self-heals
+/// without the caller orchestrating it. The daemon's output is discarded; only
+/// the `ime <arg>` output reaches stdout (via `exec`), keeping `get` results
+/// clean. `arg` is `get` or an IME value such as `on`/`off`.
+pub fn wsl2_fallback_command(server_path: &str, arg: &str) -> Vec<String> {
+    vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        format!(
+            "setsid '{server_path}' serve >/dev/null 2>&1 </dev/null & exec '{server_path}' ime {arg}"
+        ),
+    ]
+}
+
 /// Build the Windows server executable path from the resolved data-dir base
 /// (a WSL path like `/mnt/c/Users/<user>/.local/share`).
 pub fn windows_server_path(data_dir_base: &str) -> Option<String> {
