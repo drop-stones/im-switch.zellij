@@ -4,7 +4,6 @@ pub const CMD_KEY: &str = "im_switch_cmd";
 
 pub const CMD_DETECT_PLATFORM: &str = "detect_platform";
 pub const CMD_RESOLVE_HOME: &str = "resolve_home";
-pub const CMD_RESOLVE_WIN_DATA_DIR: &str = "resolve_win_data_dir";
 pub const CMD_CHECK_VERSION: &str = "check_version";
 pub const CMD_MKDIR: &str = "mkdir";
 pub const CMD_DOWNLOAD: &str = "download";
@@ -96,7 +95,6 @@ pub enum CliSetupPhase {
     Idle,
     DetectingPlatform,
     ResolvingHome,
-    ResolvingWinDataDir,
     CheckingVersion,
     CreatingDirectory,
     Downloading,

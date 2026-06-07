@@ -9,8 +9,8 @@ use zellij_tile::prelude::*;
 use backend::Backend;
 use cli::{
     CliSetupPhase, CMD_CHECK_VERSION, CMD_CHMOD, CMD_DETECT_PLATFORM, CMD_DOWNLOAD, CMD_EXTRACT,
-    CMD_FALLBACK_KEY, CMD_GET_IM, CMD_KEY, CMD_MKDIR, CMD_RESOLVE_HOME, CMD_RESOLVE_WIN_DATA_DIR,
-    CMD_START_DAEMON, CMD_SWITCH_IM, REQUIRED_CLI_VERSION,
+    CMD_FALLBACK_KEY, CMD_GET_IM, CMD_KEY, CMD_MKDIR, CMD_RESOLVE_HOME, CMD_START_DAEMON,
+    CMD_SWITCH_IM, REQUIRED_CLI_VERSION,
 };
 use config::Strategy;
 use platform::{InstallDirResolution, Platform};
@@ -39,8 +39,6 @@ struct State {
     default_im: Option<String>,
     strategy: Strategy,
     wsl2_server: bool,
-    /// WSL2 fast path: resolved path to the Windows server `im-switch.exe`.
-    windows_server_path: String,
     /// How IME get/set is executed; resolved at `become_ready`.
     backend: Option<Backend>,
     /// Fallback command for the in-flight IME operation, run if the primary
@@ -82,7 +80,6 @@ impl Default for State {
             default_im: None,
             strategy: Strategy::default(),
             wsl2_server: false,
-            windows_server_path: String::new(),
             backend: None,
             pending_fallback: None,
             raw_config: BTreeMap::new(),
@@ -322,7 +319,6 @@ impl State {
         match cmd.as_str() {
             CMD_DETECT_PLATFORM => self.handle_detect_platform(exit_code, stdout),
             CMD_RESOLVE_HOME => self.handle_resolve_home(exit_code, stdout),
-            CMD_RESOLVE_WIN_DATA_DIR => self.handle_resolve_win_data_dir(exit_code, stdout),
             CMD_CHECK_VERSION => self.handle_check_version(exit_code, stdout),
             CMD_MKDIR => self.handle_mkdir(exit_code),
             CMD_DOWNLOAD => self.handle_download(exit_code, stderr),
@@ -381,35 +377,6 @@ impl State {
             return;
         };
         self.install_dir = dir;
-        if self.is_fast_path() {
-            self.resolve_win_data_dir();
-        } else {
-            self.check_version();
-        }
-    }
-
-    /// WSL2 fast path: resolve the Windows-side data dir (where the server
-    /// `im-switch.exe` lives) before checking the Linux client version.
-    fn resolve_win_data_dir(&mut self) {
-        self.setup_phase = CliSetupPhase::ResolvingWinDataDir;
-        let cmd = platform::win_data_dir_command();
-        let cmd_refs: Vec<&str> = cmd.iter().map(|s| s.as_str()).collect();
-        run_command(&cmd_refs, cli::make_context(CMD_RESOLVE_WIN_DATA_DIR));
-    }
-
-    fn handle_resolve_win_data_dir(&mut self, exit_code: Option<i32>, stdout: &[u8]) {
-        if exit_code != Some(0) {
-            eprintln!("im-switch: failed to resolve Windows data directory");
-            self.setup_phase = CliSetupPhase::Failed;
-            return;
-        }
-        let output = std::str::from_utf8(stdout).unwrap_or("");
-        let Some(server_path) = platform::windows_server_path(output) else {
-            eprintln!("im-switch: Windows data directory is empty");
-            self.setup_phase = CliSetupPhase::Failed;
-            return;
-        };
-        self.windows_server_path = server_path;
         self.check_version();
     }
 
@@ -505,9 +472,11 @@ impl State {
             };
         }
         if self.is_fast_path() {
+            // The Windows server `.exe` lives alongside the Linux client in the
+            // WSL install dir (see zellij-ime-backend-seam: option B).
             return Backend::Wsl2Fast {
                 client_path: self.cli_path.clone(),
-                server_path: self.windows_server_path.clone(),
+                server_path: format!("{}/{}", self.install_dir, platform::WSL2_SERVER_FILENAME),
             };
         }
         Backend::Direct {
@@ -557,10 +526,7 @@ impl State {
         if self.custom_get_command.is_some() {
             eprintln!("im-switch: ready (custom commands)");
         } else if self.is_fast_path() {
-            eprintln!(
-                "im-switch: ready (wsl2 fast path; client: {}, server: {})",
-                self.cli_path, self.windows_server_path
-            );
+            eprintln!("im-switch: ready (wsl2 fast path; install dir: {})", self.install_dir);
         } else {
             eprintln!("im-switch: ready (cli: {})", self.cli_path);
         }
