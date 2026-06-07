@@ -16,6 +16,24 @@ pub const CMD_START_DAEMON: &str = "start_daemon";
 
 pub const REQUIRED_CLI_VERSION: &str = "0.1.1";
 
+/// Context-map key marking an IME command as a fallback retry, so a second
+/// transport failure does not loop back into another fallback.
+pub const CMD_FALLBACK_KEY: &str = "fallback";
+
+/// Exit code the `--remote` client returns on transport failure (daemon
+/// unreachable). Mirrors `EXIT_TRANSPORT` in the im-switch crate's client.
+pub const EXIT_TRANSPORT: i32 = 2;
+
+/// Decide whether a fast-path IME command result warrants falling back to the
+/// direct `.exe`.
+///
+/// Only a transport failure (exit 2 = daemon unreachable) from a non-fallback
+/// fast-path command qualifies. This makes the `--remote` call double as its
+/// own reachability probe: no separate probe step is needed.
+pub fn wants_fallback(is_fast_path: bool, exit_code: Option<i32>, already_fallback: bool) -> bool {
+    is_fast_path && exit_code == Some(EXIT_TRANSPORT) && !already_fallback
+}
+
 /// Create a context BTreeMap for run_command.
 pub fn make_context(cmd: &str) -> BTreeMap<String, String> {
     let mut ctx = BTreeMap::new();
@@ -124,5 +142,19 @@ mod tests {
     fn test_make_context() {
         let ctx = make_context("check_version");
         assert_eq!(ctx.get(CMD_KEY), Some(&"check_version".to_string()));
+    }
+
+    #[test]
+    fn test_wants_fallback() {
+        // Transport failure on a fast-path command: fall back.
+        assert!(wants_fallback(true, Some(2), false));
+        // Already a fallback retry: do not loop.
+        assert!(!wants_fallback(true, Some(2), true));
+        // Not fast path: never fall back.
+        assert!(!wants_fallback(false, Some(2), false));
+        // Other exit codes are real results, not transport failures.
+        assert!(!wants_fallback(true, Some(0), false));
+        assert!(!wants_fallback(true, Some(1), false));
+        assert!(!wants_fallback(true, None, false));
     }
 }

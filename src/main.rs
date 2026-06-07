@@ -7,8 +7,8 @@ use zellij_tile::prelude::*;
 
 use cli::{
     CliSetupPhase, CMD_CHECK_VERSION, CMD_CHMOD, CMD_DETECT_PLATFORM, CMD_DOWNLOAD, CMD_EXTRACT,
-    CMD_GET_IM, CMD_KEY, CMD_MKDIR, CMD_RESOLVE_HOME, CMD_RESOLVE_WIN_DATA_DIR, CMD_START_DAEMON,
-    CMD_SWITCH_IM, REQUIRED_CLI_VERSION,
+    CMD_FALLBACK_KEY, CMD_GET_IM, CMD_KEY, CMD_MKDIR, CMD_RESOLVE_HOME, CMD_RESOLVE_WIN_DATA_DIR,
+    CMD_START_DAEMON, CMD_SWITCH_IM, REQUIRED_CLI_VERSION,
 };
 use config::Strategy;
 use platform::{InstallDirResolution, Platform};
@@ -42,6 +42,9 @@ struct State {
     /// WSL2 fast path: set once the daemon has been started and the path is
     /// active. Gates IME actions (suppressed in fast-path mode until set).
     fast_path_ready: bool,
+    /// WSL2 fast path: the direct `.exe` command equivalent to the in-flight
+    /// `--remote` IME command, used to retry if the daemon is unreachable.
+    fallback_cmd: Option<Vec<String>>,
     raw_config: BTreeMap<String, String>,
 
     // Custom IM commands (Linux only, overrides im-switch CLI)
@@ -80,6 +83,7 @@ impl Default for State {
             wsl2_server: false,
             windows_server_path: String::new(),
             fast_path_ready: false,
+            fallback_cmd: None,
             raw_config: BTreeMap::new(),
             custom_get_command: None,
             custom_set_command: None,
@@ -118,8 +122,9 @@ impl State {
         self.wsl2_server && matches!(self.platform, Some(Platform::Wsl2(_)))
     }
 
-    /// Whether IME actions may run now. In fast-path mode they are suppressed
-    /// until the daemon is confirmed reachable (probe wired in a later step).
+    /// Whether IME actions may run now. In fast-path mode this also requires
+    /// the daemon launch to have been kicked off (in `become_ready`); an
+    /// unreachable daemon is handled reactively via fallback, not a probe.
     fn ime_ready(&self) -> bool {
         self.setup_phase == CliSetupPhase::Ready
             && (!self.is_fast_path() || self.fast_path_ready)
@@ -158,14 +163,17 @@ impl State {
     // Fixed strategy
     // ============================================================
 
-    fn fixed_switch_to_default(&self) {
+    fn fixed_switch_to_default(&mut self) {
         if !self.ime_ready() {
             return;
         }
-        let Some(im_value) = &self.default_im else {
+        let Some(im_value) = self.default_im.clone() else {
             return;
         };
-        let cmd = self.build_set_command(im_value);
+        let cmd = self.build_set_command(&im_value);
+        self.fallback_cmd = self
+            .is_fast_path()
+            .then(|| self.build_set_command_direct(&im_value));
         let cmd_refs: Vec<&str> = cmd.iter().map(|s| s.as_str()).collect();
         run_command(&cmd_refs, cli::make_context(CMD_SWITCH_IM));
     }
@@ -268,8 +276,27 @@ impl State {
         platform.switch_command(&self.cli_path, im_value)
     }
 
+    /// WSL2 fast-path fallback: query the IME by invoking the Windows server
+    /// `.exe` directly (slow but reliable), bypassing the daemon.
+    fn build_get_command_direct(&self) -> Vec<String> {
+        self.platform
+            .as_ref()
+            .unwrap()
+            .get_command(&self.windows_server_path)
+    }
+
+    /// WSL2 fast-path fallback: set the IME by invoking the Windows server
+    /// `.exe` directly (slow but reliable), bypassing the daemon.
+    fn build_set_command_direct(&self, im_value: &str) -> Vec<String> {
+        self.platform
+            .as_ref()
+            .unwrap()
+            .switch_command(&self.windows_server_path, im_value)
+    }
+
     fn start_get(&mut self, pane: u32) {
         let cmd = self.build_get_command();
+        self.fallback_cmd = self.is_fast_path().then(|| self.build_get_command_direct());
         let cmd_refs: Vec<&str> = cmd.iter().map(|s| s.as_str()).collect();
         self.io_busy = true;
         self.get_target = Some(pane);
@@ -278,6 +305,9 @@ impl State {
 
     fn start_set(&mut self, target: Committed, im_value: String) {
         let cmd = self.build_set_command(&im_value);
+        self.fallback_cmd = self
+            .is_fast_path()
+            .then(|| self.build_set_command_direct(&im_value));
         let cmd_refs: Vec<&str> = cmd.iter().map(|s| s.as_str()).collect();
         self.io_busy = true;
         self.set_target = Some(target);
@@ -348,8 +378,16 @@ impl State {
             CMD_DOWNLOAD => self.handle_download(exit_code, stderr),
             CMD_EXTRACT => self.handle_extract(exit_code),
             CMD_CHMOD => self.handle_chmod(exit_code),
-            CMD_GET_IM => self.handle_get_im_result(exit_code, stdout),
-            CMD_SWITCH_IM => self.handle_switch_im_result(exit_code, stderr),
+            CMD_GET_IM => {
+                if !self.try_fallback(CMD_GET_IM, exit_code, context) {
+                    self.handle_get_im_result(exit_code, stdout);
+                }
+            }
+            CMD_SWITCH_IM => {
+                if !self.try_fallback(CMD_SWITCH_IM, exit_code, context) {
+                    self.handle_switch_im_result(exit_code, stderr);
+                }
+            }
             _ => {}
         }
     }
@@ -515,6 +553,35 @@ impl State {
         let cmd = platform::start_daemon_command(&self.windows_server_path);
         let cmd_refs: Vec<&str> = cmd.iter().map(|s| s.as_str()).collect();
         run_command(&cmd_refs, cli::make_context(CMD_START_DAEMON));
+    }
+
+    /// WSL2 fast path: if a `--remote` IME command reported transport failure
+    /// (daemon unreachable), re-run the same operation against the Windows
+    /// server `.exe` directly and respawn the daemon for next time.
+    ///
+    /// Returns true when a fallback command was issued, in which case the
+    /// caller must skip the normal result handler — the retried command's
+    /// result (marked with `CMD_FALLBACK_KEY`) will be handled when it arrives.
+    fn try_fallback(
+        &mut self,
+        cmd: &str,
+        exit_code: Option<i32>,
+        context: &BTreeMap<String, String>,
+    ) -> bool {
+        let already = context.contains_key(CMD_FALLBACK_KEY);
+        if !cli::wants_fallback(self.is_fast_path(), exit_code, already) {
+            return false;
+        }
+        let Some(direct) = self.fallback_cmd.take() else {
+            return false;
+        };
+        eprintln!("im-switch: daemon unreachable, using direct .exe and restarting daemon");
+        self.start_daemon();
+        let cmd_refs: Vec<&str> = direct.iter().map(|s| s.as_str()).collect();
+        let mut ctx = cli::make_context(cmd);
+        ctx.insert(CMD_FALLBACK_KEY.to_string(), "1".to_string());
+        run_command(&cmd_refs, ctx);
+        true
     }
 
     fn become_ready(&mut self) {
