@@ -36,6 +36,10 @@ struct State {
     platform: Option<Platform>,
     install_dir: String,
     cli_path: String,
+    /// Pending binary downloads as `(download target triple, filename)`: one
+    /// item normally, two on the WSL2 fast path (Linux client + Windows server).
+    download_specs: Vec<(String, String)>,
+    download_idx: usize,
     default_im: Option<String>,
     strategy: Strategy,
     wsl2_server: bool,
@@ -77,6 +81,8 @@ impl Default for State {
             platform: None,
             install_dir: String::new(),
             cli_path: String::new(),
+            download_specs: Vec::new(),
+            download_idx: 0,
             default_im: None,
             strategy: Strategy::default(),
             wsl2_server: false,
@@ -299,10 +305,47 @@ impl State {
 
     fn start_download(&mut self) {
         let platform = self.platform.as_ref().unwrap();
-        let cmd = platform.mkdir_command(&self.install_dir);
-        let cmd_refs: Vec<&str> = cmd.iter().map(|s| s.as_str()).collect();
+        // Build the download queue: the fast path needs the Linux client and the
+        // Windows server; every other case needs just the platform's own binary.
+        let specs: Vec<(String, String)> = match (self.is_fast_path(), platform.fast_path_targets())
+        {
+            (true, Some(targets)) => targets
+                .iter()
+                .map(|(t, f)| (t.to_string(), f.to_string()))
+                .collect(),
+            _ => vec![(
+                platform.download_target().to_string(),
+                platform.cli_filename().to_string(),
+            )],
+        };
+        let mkdir = platform.mkdir_command(&self.install_dir);
+        self.download_specs = specs;
+        self.download_idx = 0;
         self.setup_phase = CliSetupPhase::CreatingDirectory;
+        let cmd_refs: Vec<&str> = mkdir.iter().map(|s| s.as_str()).collect();
         run_command(&cmd_refs, cli::make_context(CMD_MKDIR));
+    }
+
+    /// Download (then extract + chmod) the binary at `download_idx`.
+    fn download_current(&mut self) {
+        let (target, _) = &self.download_specs[self.download_idx];
+        let url = cli::download_url(target, REQUIRED_CLI_VERSION);
+        let archive = format!("{}/im-switch.tar.gz", self.install_dir);
+        self.setup_phase = CliSetupPhase::Downloading;
+        run_command(
+            &["curl", "-L", "-o", &archive, &url],
+            cli::make_context(CMD_DOWNLOAD),
+        );
+    }
+
+    /// Advance to the next queued download, or finish setup when done.
+    fn advance_download(&mut self) {
+        self.download_idx += 1;
+        if self.download_idx >= self.download_specs.len() {
+            self.become_ready();
+        } else {
+            self.download_current();
+        }
     }
 
     fn handle_command_result(
@@ -393,17 +436,8 @@ impl State {
                 );
             }
         }
-        // Fast path does not yet auto-download its two binaries (deferred);
-        // for now the user pre-places them. Fail clearly instead of running the
-        // single-binary download flow, which would install the wrong layout.
-        if self.is_fast_path() {
-            eprintln!(
-                "im-switch: fast path client not found or too old at {} (auto-download not yet implemented; pre-place the binary)",
-                self.cli_path
-            );
-            self.setup_phase = CliSetupPhase::Failed;
-            return;
-        }
+        // Only the client version is checked; on the fast path the server `.exe`
+        // is downloaded alongside it at the same version, so they stay in sync.
         self.start_download();
     }
 
@@ -413,14 +447,7 @@ impl State {
             self.setup_phase = CliSetupPhase::Failed;
             return;
         }
-        let target = self.platform.as_ref().unwrap().download_target();
-        let url = cli::download_url(target, REQUIRED_CLI_VERSION);
-        let archive = format!("{}/im-switch.tar.gz", self.install_dir);
-        self.setup_phase = CliSetupPhase::Downloading;
-        run_command(
-            &["curl", "-L", "-o", &archive, &url],
-            cli::make_context(CMD_DOWNLOAD),
-        );
+        self.download_current();
     }
 
     fn handle_download(&mut self, exit_code: Option<i32>, stderr: &[u8]) {
@@ -444,13 +471,15 @@ impl State {
             self.setup_phase = CliSetupPhase::Failed;
             return;
         }
+        let (_, filename) = &self.download_specs[self.download_idx];
+        let bin_path = format!("{}/{}", self.install_dir, filename);
         let platform = self.platform.as_ref().unwrap();
-        if let Some(cmd) = platform.post_extract_command(&self.cli_path) {
-            self.setup_phase = CliSetupPhase::SettingPermissions;
+        if let Some(cmd) = platform.post_extract_command(&bin_path) {
             let cmd_refs: Vec<&str> = cmd.iter().map(|s| s.as_str()).collect();
+            self.setup_phase = CliSetupPhase::SettingPermissions;
             run_command(&cmd_refs, cli::make_context(CMD_CHMOD));
         } else {
-            self.become_ready();
+            self.advance_download();
         }
     }
 
@@ -460,7 +489,7 @@ impl State {
             self.setup_phase = CliSetupPhase::Failed;
             return;
         }
-        self.become_ready();
+        self.advance_download();
     }
 
     /// Construct the execution backend from the resolved setup state.

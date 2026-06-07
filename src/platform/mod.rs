@@ -110,6 +110,19 @@ impl Platform {
         }
     }
 
+    /// The WSL2 fast path needs two binaries in the WSL install dir: the native
+    /// Linux client and the Windows server. Returns their `(download target,
+    /// filename)` pairs for this platform's arch, or `None` off the fast path.
+    pub fn fast_path_targets(&self) -> Option<[(&'static str, &'static str); 2]> {
+        match self {
+            Platform::Wsl2(arch) => Some([
+                (linux::download_target(arch), LINUX_CLIENT_FILENAME),
+                (wsl2::download_target(arch), WSL2_SERVER_FILENAME),
+            ]),
+            _ => None,
+        }
+    }
+
     /// Resolve the default IM value for non-base modes.
     ///
     /// - Linux/macOS: read from user config (`default_im`, `default_im_mac`)
@@ -336,6 +349,18 @@ mod tests {
             Platform::Windows(Arch::Aarch64).download_target(),
             "aarch64-pc-windows-msvc"
         );
+    }
+
+    #[test]
+    fn test_fast_path_targets() {
+        let t = Platform::Wsl2(Arch::X86_64).fast_path_targets().unwrap();
+        assert_eq!(t[0], ("x86_64-unknown-linux-musl", LINUX_CLIENT_FILENAME));
+        assert_eq!(t[1], ("x86_64-pc-windows-msvc", WSL2_SERVER_FILENAME));
+        let t = Platform::Wsl2(Arch::Aarch64).fast_path_targets().unwrap();
+        assert_eq!(t[0].0, "aarch64-unknown-linux-musl");
+        assert_eq!(t[1].0, "aarch64-pc-windows-msvc");
+        assert!(Platform::Linux(Arch::X86_64).fast_path_targets().is_none());
+        assert!(Platform::Windows(Arch::X86_64).fast_path_targets().is_none());
     }
 
     #[test]
