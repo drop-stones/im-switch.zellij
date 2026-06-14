@@ -15,15 +15,23 @@ pub const LINUX_CLIENT_FILENAME: &str = "im-switch";
 /// option B).
 pub const WSL2_SERVER_FILENAME: &str = "im-switch.exe";
 
+/// Escape a string so it can be safely embedded inside single quotes in a shell
+/// command. A literal `'` (a valid character in Unix paths) is rewritten as
+/// `'\''`, which closes the quote, inserts an escaped quote, then reopens it.
+pub fn sh_quote(s: &str) -> String {
+    s.replace('\'', "'\\''")
+}
+
 /// Command (WSL2 fast path) that starts the Windows server daemon detached so it
 /// outlives the launching shell, returning immediately. `setsid` (a new session)
 /// is required — `nohup` does not keep a WSL interop process alive after the
 /// shell exits.
 pub fn start_daemon_command(server_path: &str) -> Vec<String> {
+    let server = sh_quote(server_path);
     vec![
         "sh".to_string(),
         "-c".to_string(),
-        format!("setsid '{server_path}' serve >/dev/null 2>&1 </dev/null &"),
+        format!("setsid '{server}' serve >/dev/null 2>&1 </dev/null &"),
     ]
 }
 
@@ -45,12 +53,11 @@ pub fn wsl2_remote_command(client_path: &str, arg: &str) -> Vec<String> {
 /// the `ime <arg>` output reaches stdout (via `exec`), keeping `get` results
 /// clean. `arg` is `get` or an IME value such as `on`/`off`.
 pub fn wsl2_fallback_command(server_path: &str, arg: &str) -> Vec<String> {
+    let server = sh_quote(server_path);
     vec![
         "sh".to_string(),
         "-c".to_string(),
-        format!(
-            "setsid '{server_path}' serve >/dev/null 2>&1 </dev/null & exec '{server_path}' ime {arg}"
-        ),
+        format!("setsid '{server}' serve >/dev/null 2>&1 </dev/null & exec '{server}' ime {arg}"),
     ]
 }
 
@@ -491,6 +498,30 @@ mod tests {
         assert_eq!(
             Platform::Windows(Arch::X86_64).post_extract_command("/path/im-switch.exe"),
             None
+        );
+    }
+
+    #[test]
+    fn test_sh_quote() {
+        assert_eq!(
+            sh_quote("/home/user/im-switch.exe"),
+            "/home/user/im-switch.exe"
+        );
+        // A single quote is closed, escaped, then reopened.
+        assert_eq!(sh_quote("/home/o'brien/x"), "/home/o'\\''brien/x");
+    }
+
+    #[test]
+    fn test_command_builders_escape_quotes() {
+        let path = "/home/o'brien/im-switch.exe";
+        let quoted = "/home/o'\\''brien/im-switch.exe";
+        assert_eq!(
+            start_daemon_command(path)[2],
+            format!("setsid '{quoted}' serve >/dev/null 2>&1 </dev/null &")
+        );
+        assert_eq!(
+            wsl2_fallback_command(path, "off")[2],
+            format!("setsid '{quoted}' serve >/dev/null 2>&1 </dev/null & exec '{quoted}' ime off")
         );
     }
 }

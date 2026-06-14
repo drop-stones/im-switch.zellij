@@ -457,12 +457,10 @@ impl State {
             self.setup_phase = CliSetupPhase::Failed;
             return;
         }
-        let archive = format!("{}/im-switch.tar.gz", self.install_dir);
+        let dir = platform::sh_quote(&self.install_dir);
+        let archive = platform::sh_quote(&format!("{}/im-switch.tar.gz", self.install_dir));
         // Extract, then remove the archive so it doesn't linger in the install dir.
-        let script = format!(
-            "tar xzf '{archive}' -C '{}' && rm -f '{archive}'",
-            self.install_dir
-        );
+        let script = format!("tar xzf '{archive}' -C '{dir}' && rm -f '{archive}'");
         self.setup_phase = CliSetupPhase::Extracting;
         run_command(&["sh", "-c", &script], cli::make_context(CMD_EXTRACT));
     }
