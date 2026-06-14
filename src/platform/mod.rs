@@ -7,6 +7,60 @@ use crate::config;
 
 const UNIX_INSTALL_DIR_SUFFIX: &str = ".local/share/im-switch.zellij";
 
+/// Filename of the native Linux client used on WSL2 fast path (no `.exe`).
+pub const LINUX_CLIENT_FILENAME: &str = "im-switch";
+
+/// Filename of the Windows server binary on the WSL2 fast path. It lives in the
+/// same WSL install dir as the Linux client (see zellij-ime-backend-seam:
+/// option B).
+pub const WSL2_SERVER_FILENAME: &str = "im-switch.exe";
+
+/// Escape a string so it can be safely embedded inside single quotes in a shell
+/// command. A literal `'` (a valid character in Unix paths) is rewritten as
+/// `'\''`, which closes the quote, inserts an escaped quote, then reopens it.
+pub fn sh_quote(s: &str) -> String {
+    s.replace('\'', "'\\''")
+}
+
+/// Command (WSL2 fast path) that starts the Windows server daemon detached so it
+/// outlives the launching shell, returning immediately. `setsid` (a new session)
+/// is required — `nohup` does not keep a WSL interop process alive after the
+/// shell exits.
+pub fn start_daemon_command(server_path: &str) -> Vec<String> {
+    let server = sh_quote(server_path);
+    vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        format!("setsid '{server}' serve >/dev/null 2>&1 </dev/null &"),
+    ]
+}
+
+/// WSL2 fast-path primary command: forward `ime <arg>` to the daemon via the
+/// native Linux client (`<client> remote ime <arg>`). `arg` is `get` or an
+/// IME value such as `on`/`off`.
+pub fn wsl2_remote_command(client_path: &str, arg: &str) -> Vec<String> {
+    vec![
+        client_path.to_string(),
+        "remote".to_string(),
+        "ime".to_string(),
+        arg.to_string(),
+    ]
+}
+
+/// WSL2 fast-path fallback: run the Windows server `.exe` directly AND restart
+/// the daemon detached, in one self-contained command, so the daemon self-heals
+/// without the caller orchestrating it. The daemon's output is discarded; only
+/// the `ime <arg>` output reaches stdout (via `exec`), keeping `get` results
+/// clean. `arg` is `get` or an IME value such as `on`/`off`.
+pub fn wsl2_fallback_command(server_path: &str, arg: &str) -> Vec<String> {
+    let server = sh_quote(server_path);
+    vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        format!("setsid '{server}' serve >/dev/null 2>&1 </dev/null & exec '{server}' ime {arg}"),
+    ]
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Arch {
     X86_64,
@@ -60,6 +114,19 @@ impl Platform {
             Platform::MacOS(_) => macos::cli_filename(),
             Platform::Wsl2(_) => wsl2::cli_filename(),
             Platform::Windows(_) => windows::cli_filename(),
+        }
+    }
+
+    /// The WSL2 fast path needs two binaries in the WSL install dir: the native
+    /// Linux client and the Windows server. Returns their `(download target,
+    /// filename)` pairs for this platform's arch, or `None` off the fast path.
+    pub fn fast_path_targets(&self) -> Option<[(&'static str, &'static str); 2]> {
+        match self {
+            Platform::Wsl2(arch) => Some([
+                (linux::download_target(arch), LINUX_CLIENT_FILENAME),
+                (wsl2::download_target(arch), WSL2_SERVER_FILENAME),
+            ]),
+            _ => None,
         }
     }
 
@@ -292,6 +359,18 @@ mod tests {
     }
 
     #[test]
+    fn test_fast_path_targets() {
+        let t = Platform::Wsl2(Arch::X86_64).fast_path_targets().unwrap();
+        assert_eq!(t[0], ("x86_64-unknown-linux-musl", LINUX_CLIENT_FILENAME));
+        assert_eq!(t[1], ("x86_64-pc-windows-msvc", WSL2_SERVER_FILENAME));
+        let t = Platform::Wsl2(Arch::Aarch64).fast_path_targets().unwrap();
+        assert_eq!(t[0].0, "aarch64-unknown-linux-musl");
+        assert_eq!(t[1].0, "aarch64-pc-windows-msvc");
+        assert!(Platform::Linux(Arch::X86_64).fast_path_targets().is_none());
+        assert!(Platform::Windows(Arch::X86_64).fast_path_targets().is_none());
+    }
+
+    #[test]
     fn test_cli_filenames() {
         assert_eq!(Platform::Linux(Arch::X86_64).cli_filename(), "im-switch");
         assert_eq!(Platform::MacOS(Arch::Aarch64).cli_filename(), "im-switch");
@@ -419,6 +498,30 @@ mod tests {
         assert_eq!(
             Platform::Windows(Arch::X86_64).post_extract_command("/path/im-switch.exe"),
             None
+        );
+    }
+
+    #[test]
+    fn test_sh_quote() {
+        assert_eq!(
+            sh_quote("/home/user/im-switch.exe"),
+            "/home/user/im-switch.exe"
+        );
+        // A single quote is closed, escaped, then reopened.
+        assert_eq!(sh_quote("/home/o'brien/x"), "/home/o'\\''brien/x");
+    }
+
+    #[test]
+    fn test_command_builders_escape_quotes() {
+        let path = "/home/o'brien/im-switch.exe";
+        let quoted = "/home/o'\\''brien/im-switch.exe";
+        assert_eq!(
+            start_daemon_command(path)[2],
+            format!("setsid '{quoted}' serve >/dev/null 2>&1 </dev/null &")
+        );
+        assert_eq!(
+            wsl2_fallback_command(path, "off")[2],
+            format!("setsid '{quoted}' serve >/dev/null 2>&1 </dev/null & exec '{quoted}' ime off")
         );
     }
 }

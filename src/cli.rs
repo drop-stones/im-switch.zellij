@@ -11,8 +11,28 @@ pub const CMD_EXTRACT: &str = "extract";
 pub const CMD_CHMOD: &str = "chmod";
 pub const CMD_SWITCH_IM: &str = "switch_im";
 pub const CMD_GET_IM: &str = "get_im";
+pub const CMD_START_DAEMON: &str = "start_daemon";
 
-pub const REQUIRED_CLI_VERSION: &str = "0.1.1";
+pub const REQUIRED_CLI_VERSION: &str = "0.2.0";
+
+/// Context-map key marking an IME command as a fallback retry, so a second
+/// transport failure does not loop back into another fallback.
+pub const CMD_FALLBACK_KEY: &str = "fallback";
+
+/// Exit code the `--remote` client returns on transport failure (daemon
+/// unreachable). Mirrors `EXIT_TRANSPORT` in the im-switch crate's client.
+pub const EXIT_TRANSPORT: i32 = 2;
+
+/// Decide whether an IME command result warrants running its fallback command.
+///
+/// Only a transport failure (exit 2 = daemon unreachable) from a command that is
+/// not itself already a fallback qualifies. This is platform-agnostic: the
+/// caller additionally requires that a fallback command was actually provided.
+/// It makes the primary call double as its own reachability probe — no separate
+/// probe step is needed.
+pub fn wants_fallback(exit_code: Option<i32>, already_fallback: bool) -> bool {
+    exit_code == Some(EXIT_TRANSPORT) && !already_fallback
+}
 
 /// Create a context BTreeMap for run_command.
 pub fn make_context(cmd: &str) -> BTreeMap<String, String> {
@@ -121,5 +141,17 @@ mod tests {
     fn test_make_context() {
         let ctx = make_context("check_version");
         assert_eq!(ctx.get(CMD_KEY), Some(&"check_version".to_string()));
+    }
+
+    #[test]
+    fn test_wants_fallback() {
+        // Transport failure on a non-fallback command: fall back.
+        assert!(wants_fallback(Some(2), false));
+        // Already a fallback retry: do not loop.
+        assert!(!wants_fallback(Some(2), true));
+        // Other exit codes are real results, not transport failures.
+        assert!(!wants_fallback(Some(0), false));
+        assert!(!wants_fallback(Some(1), false));
+        assert!(!wants_fallback(None, false));
     }
 }

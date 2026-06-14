@@ -68,6 +68,30 @@ Always switches to `default_im` when entering non-base modes. The IM is not rest
 strategy "fixed"
 ```
 
+### `wsl2_server`
+
+On WSL2 the plugin controls the **Windows** IME. By default it runs `im-switch.exe` through WSL interop on every switch, which adds about 60 ms of process-startup latency per call.
+
+Set `wsl2_server true` to enable the **loopback IPC fast path**: a long-lived Windows daemon is started once and each switch is forwarded to it over TCP (about 1–2 ms instead of 60 ms), with a transparent fallback to a direct call if the daemon is unreachable.
+
+```kdl
+wsl2_server true
+```
+
+Requirements:
+
+- WSL2 **mirrored networking mode** (Windows 11 22H2+), set in `C:\Users\<user>\.wslconfig` (run `wsl --shutdown` after editing):
+
+  ```ini
+  [wsl2]
+  networkingMode=mirrored
+
+  [experimental]
+  hostAddressLoopback=true
+  ```
+
+Default: `false`. When enabled, the plugin auto-downloads two binaries into its install dir — the native Linux client and the Windows server — so there is no manual setup.
+
 ## Troubleshooting
 
 Plugin logs go to zellij's log file (lines prefixed with `im-switch:`):

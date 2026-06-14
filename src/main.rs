@@ -1,3 +1,4 @@
+mod backend;
 mod cli;
 mod config;
 mod platform;
@@ -5,9 +6,11 @@ mod platform;
 use std::collections::BTreeMap;
 use zellij_tile::prelude::*;
 
+use backend::Backend;
 use cli::{
     CliSetupPhase, CMD_CHECK_VERSION, CMD_CHMOD, CMD_DETECT_PLATFORM, CMD_DOWNLOAD, CMD_EXTRACT,
-    CMD_GET_IM, CMD_KEY, CMD_MKDIR, CMD_RESOLVE_HOME, CMD_SWITCH_IM, REQUIRED_CLI_VERSION,
+    CMD_FALLBACK_KEY, CMD_GET_IM, CMD_KEY, CMD_MKDIR, CMD_RESOLVE_HOME, CMD_START_DAEMON,
+    CMD_SWITCH_IM, REQUIRED_CLI_VERSION,
 };
 use config::Strategy;
 use platform::{InstallDirResolution, Platform};
@@ -33,8 +36,18 @@ struct State {
     platform: Option<Platform>,
     install_dir: String,
     cli_path: String,
+    /// Pending binary downloads as `(download target triple, filename)`: one
+    /// item normally, two on the WSL2 fast path (Linux client + Windows server).
+    download_specs: Vec<(String, String)>,
+    download_idx: usize,
     default_im: Option<String>,
     strategy: Strategy,
+    wsl2_server: bool,
+    /// How IME get/set is executed; resolved at `become_ready`.
+    backend: Option<Backend>,
+    /// Fallback command for the in-flight IME operation, run if the primary
+    /// fails with a transport error. Generic: set from the backend's command.
+    pending_fallback: Option<Vec<String>>,
     raw_config: BTreeMap<String, String>,
 
     // Custom IM commands (Linux only, overrides im-switch CLI)
@@ -68,8 +81,13 @@ impl Default for State {
             platform: None,
             install_dir: String::new(),
             cli_path: String::new(),
+            download_specs: Vec::new(),
+            download_idx: 0,
             default_im: None,
             strategy: Strategy::default(),
+            wsl2_server: false,
+            backend: None,
+            pending_fallback: None,
             raw_config: BTreeMap::new(),
             custom_get_command: None,
             custom_set_command: None,
@@ -100,6 +118,18 @@ impl State {
 
     fn in_base_mode(&self) -> bool {
         self.current_mode == self.base_mode
+    }
+
+    /// Whether the WSL2 IPC fast path is in use (opted in via config and
+    /// running on WSL2).
+    fn is_fast_path(&self) -> bool {
+        self.wsl2_server && matches!(self.platform, Some(Platform::Wsl2(_)))
+    }
+
+    /// Whether IME actions may run now. Once ready, the backend is resolved and
+    /// any unreachable daemon is handled reactively via the command fallback.
+    fn ime_ready(&self) -> bool {
+        self.setup_phase == CliSetupPhase::Ready
     }
 
     fn crosses_base_boundary(&self, old_mode: InputMode, new_mode: InputMode) -> bool {
@@ -135,16 +165,32 @@ impl State {
     // Fixed strategy
     // ============================================================
 
-    fn fixed_switch_to_default(&self) {
-        if self.setup_phase != CliSetupPhase::Ready {
+    fn fixed_switch_to_default(&mut self) {
+        if !self.ime_ready() {
             return;
         }
-        let Some(im_value) = &self.default_im else {
+        let Some(im_value) = self.default_im.clone() else {
             return;
         };
-        let cmd = self.build_set_command(im_value);
-        let cmd_refs: Vec<&str> = cmd.iter().map(|s| s.as_str()).collect();
+        self.run_apply(&im_value);
+    }
+
+    /// Dispatch a "set IME to `value`" command via the backend, stashing its
+    /// fallback for the generic transport-failure retry.
+    fn run_apply(&mut self, value: &str) {
+        let cmd = self.backend.as_ref().expect("backend ready").apply_im(value);
+        self.pending_fallback = cmd.fallback;
+        let cmd_refs: Vec<&str> = cmd.primary.iter().map(|s| s.as_str()).collect();
         run_command(&cmd_refs, cli::make_context(CMD_SWITCH_IM));
+    }
+
+    /// Dispatch a "read current IME" command via the backend, stashing its
+    /// fallback for the generic transport-failure retry.
+    fn run_read(&mut self) {
+        let cmd = self.backend.as_ref().expect("backend ready").read_im();
+        self.pending_fallback = cmd.fallback;
+        let cmd_refs: Vec<&str> = cmd.primary.iter().map(|s| s.as_str()).collect();
+        run_command(&cmd_refs, cli::make_context(CMD_GET_IM));
     }
 
     // ============================================================
@@ -162,7 +208,7 @@ impl State {
     }
 
     fn reconcile(&mut self) {
-        if self.setup_phase != CliSetupPhase::Ready {
+        if !self.ime_ready() {
             return;
         }
         if self.io_busy {
@@ -209,38 +255,16 @@ impl State {
         }
     }
 
-    fn build_get_command(&self) -> Vec<String> {
-        if let Some(cmd) = &self.custom_get_command {
-            return cmd.clone();
-        }
-        let platform = self.platform.as_ref().unwrap();
-        platform.get_command(&self.cli_path)
-    }
-
-    fn build_set_command(&self, im_value: &str) -> Vec<String> {
-        if let Some(cmd) = &self.custom_set_command {
-            let mut full = cmd.clone();
-            full.push(im_value.to_string());
-            return full;
-        }
-        let platform = self.platform.as_ref().unwrap();
-        platform.switch_command(&self.cli_path, im_value)
-    }
-
     fn start_get(&mut self, pane: u32) {
-        let cmd = self.build_get_command();
-        let cmd_refs: Vec<&str> = cmd.iter().map(|s| s.as_str()).collect();
         self.io_busy = true;
         self.get_target = Some(pane);
-        run_command(&cmd_refs, cli::make_context(CMD_GET_IM));
+        self.run_read();
     }
 
     fn start_set(&mut self, target: Committed, im_value: String) {
-        let cmd = self.build_set_command(&im_value);
-        let cmd_refs: Vec<&str> = cmd.iter().map(|s| s.as_str()).collect();
         self.io_busy = true;
         self.set_target = Some(target);
-        run_command(&cmd_refs, cli::make_context(CMD_SWITCH_IM));
+        self.run_apply(&im_value);
     }
 
     // ============================================================
@@ -263,8 +287,14 @@ impl State {
     }
 
     fn check_version(&mut self) {
-        let platform = self.platform.as_ref().unwrap();
-        self.cli_path = format!("{}/{}", self.install_dir, platform.cli_filename());
+        // Fast path queries the native Linux client (no `.exe`); otherwise the
+        // platform's own CLI binary.
+        let filename = if self.is_fast_path() {
+            platform::LINUX_CLIENT_FILENAME
+        } else {
+            self.platform.as_ref().unwrap().cli_filename()
+        };
+        self.cli_path = format!("{}/{}", self.install_dir, filename);
 
         self.setup_phase = CliSetupPhase::CheckingVersion;
         run_command(
@@ -275,10 +305,47 @@ impl State {
 
     fn start_download(&mut self) {
         let platform = self.platform.as_ref().unwrap();
-        let cmd = platform.mkdir_command(&self.install_dir);
-        let cmd_refs: Vec<&str> = cmd.iter().map(|s| s.as_str()).collect();
+        // Build the download queue: the fast path needs the Linux client and the
+        // Windows server; every other case needs just the platform's own binary.
+        let specs: Vec<(String, String)> = match (self.is_fast_path(), platform.fast_path_targets())
+        {
+            (true, Some(targets)) => targets
+                .iter()
+                .map(|(t, f)| (t.to_string(), f.to_string()))
+                .collect(),
+            _ => vec![(
+                platform.download_target().to_string(),
+                platform.cli_filename().to_string(),
+            )],
+        };
+        let mkdir = platform.mkdir_command(&self.install_dir);
+        self.download_specs = specs;
+        self.download_idx = 0;
         self.setup_phase = CliSetupPhase::CreatingDirectory;
+        let cmd_refs: Vec<&str> = mkdir.iter().map(|s| s.as_str()).collect();
         run_command(&cmd_refs, cli::make_context(CMD_MKDIR));
+    }
+
+    /// Download (then extract + chmod) the binary at `download_idx`.
+    fn download_current(&mut self) {
+        let (target, _) = &self.download_specs[self.download_idx];
+        let url = cli::download_url(target, REQUIRED_CLI_VERSION);
+        let archive = format!("{}/im-switch.tar.gz", self.install_dir);
+        self.setup_phase = CliSetupPhase::Downloading;
+        run_command(
+            &["curl", "-L", "-o", &archive, &url],
+            cli::make_context(CMD_DOWNLOAD),
+        );
+    }
+
+    /// Advance to the next queued download, or finish setup when done.
+    fn advance_download(&mut self) {
+        self.download_idx += 1;
+        if self.download_idx >= self.download_specs.len() {
+            self.become_ready();
+        } else {
+            self.download_current();
+        }
     }
 
     fn handle_command_result(
@@ -300,8 +367,16 @@ impl State {
             CMD_DOWNLOAD => self.handle_download(exit_code, stderr),
             CMD_EXTRACT => self.handle_extract(exit_code),
             CMD_CHMOD => self.handle_chmod(exit_code),
-            CMD_GET_IM => self.handle_get_im_result(exit_code, stdout),
-            CMD_SWITCH_IM => self.handle_switch_im_result(exit_code, stderr),
+            CMD_GET_IM => {
+                if !self.try_fallback(CMD_GET_IM, exit_code, context) {
+                    self.handle_get_im_result(exit_code, stdout);
+                }
+            }
+            CMD_SWITCH_IM => {
+                if !self.try_fallback(CMD_SWITCH_IM, exit_code, context) {
+                    self.handle_switch_im_result(exit_code, stderr);
+                }
+            }
             _ => {}
         }
     }
@@ -361,6 +436,8 @@ impl State {
                 );
             }
         }
+        // Only the client version is checked; on the fast path the server `.exe`
+        // is downloaded alongside it at the same version, so they stay in sync.
         self.start_download();
     }
 
@@ -370,14 +447,7 @@ impl State {
             self.setup_phase = CliSetupPhase::Failed;
             return;
         }
-        let target = self.platform.as_ref().unwrap().download_target();
-        let url = cli::download_url(target, REQUIRED_CLI_VERSION);
-        let archive = format!("{}/im-switch.tar.gz", self.install_dir);
-        self.setup_phase = CliSetupPhase::Downloading;
-        run_command(
-            &["curl", "-L", "-o", &archive, &url],
-            cli::make_context(CMD_DOWNLOAD),
-        );
+        self.download_current();
     }
 
     fn handle_download(&mut self, exit_code: Option<i32>, stderr: &[u8]) {
@@ -387,12 +457,12 @@ impl State {
             self.setup_phase = CliSetupPhase::Failed;
             return;
         }
-        let archive = format!("{}/im-switch.tar.gz", self.install_dir);
+        let dir = platform::sh_quote(&self.install_dir);
+        let archive = platform::sh_quote(&format!("{}/im-switch.tar.gz", self.install_dir));
+        // Extract, then remove the archive so it doesn't linger in the install dir.
+        let script = format!("tar xzf '{archive}' -C '{dir}' && rm -f '{archive}'");
         self.setup_phase = CliSetupPhase::Extracting;
-        run_command(
-            &["tar", "xzf", &archive, "-C", &self.install_dir],
-            cli::make_context(CMD_EXTRACT),
-        );
+        run_command(&["sh", "-c", &script], cli::make_context(CMD_EXTRACT));
     }
 
     fn handle_extract(&mut self, exit_code: Option<i32>) {
@@ -401,13 +471,15 @@ impl State {
             self.setup_phase = CliSetupPhase::Failed;
             return;
         }
+        let (_, filename) = &self.download_specs[self.download_idx];
+        let bin_path = format!("{}/{}", self.install_dir, filename);
         let platform = self.platform.as_ref().unwrap();
-        if let Some(cmd) = platform.post_extract_command(&self.cli_path) {
-            self.setup_phase = CliSetupPhase::SettingPermissions;
+        if let Some(cmd) = platform.post_extract_command(&bin_path) {
             let cmd_refs: Vec<&str> = cmd.iter().map(|s| s.as_str()).collect();
+            self.setup_phase = CliSetupPhase::SettingPermissions;
             run_command(&cmd_refs, cli::make_context(CMD_CHMOD));
         } else {
-            self.become_ready();
+            self.advance_download();
         }
     }
 
@@ -417,13 +489,73 @@ impl State {
             self.setup_phase = CliSetupPhase::Failed;
             return;
         }
-        self.become_ready();
+        self.advance_download();
+    }
+
+    /// Construct the execution backend from the resolved setup state.
+    fn build_backend(&self) -> Backend {
+        if let (Some(get), Some(set)) = (&self.custom_get_command, &self.custom_set_command) {
+            return Backend::Custom {
+                get: get.clone(),
+                set: set.clone(),
+            };
+        }
+        if self.is_fast_path() {
+            // The Windows server `.exe` lives alongside the Linux client in the
+            // WSL install dir (see zellij-ime-backend-seam: option B).
+            return Backend::Wsl2Fast {
+                client_path: self.cli_path.clone(),
+                server_path: format!("{}/{}", self.install_dir, platform::WSL2_SERVER_FILENAME),
+            };
+        }
+        Backend::Direct {
+            platform: self.platform.clone().expect("platform detected"),
+            cli_path: self.cli_path.clone(),
+        }
+    }
+
+    /// If the in-flight IME command failed with a transport error (exit 2) and a
+    /// fallback was provided, run the fallback once instead of the normal result
+    /// handler. Generic: knows nothing about the daemon or `--remote`.
+    ///
+    /// Returns true when a fallback was issued — its result (marked with
+    /// `CMD_FALLBACK_KEY`) is handled normally when it arrives.
+    fn try_fallback(
+        &mut self,
+        cmd: &str,
+        exit_code: Option<i32>,
+        context: &BTreeMap<String, String>,
+    ) -> bool {
+        let already = context.contains_key(CMD_FALLBACK_KEY);
+        if !cli::wants_fallback(exit_code, already) {
+            return false;
+        }
+        let Some(fallback) = self.pending_fallback.take() else {
+            return false;
+        };
+        eprintln!("im-switch: primary command unreachable, retrying via fallback");
+        let cmd_refs: Vec<&str> = fallback.iter().map(|s| s.as_str()).collect();
+        let mut ctx = cli::make_context(cmd);
+        ctx.insert(CMD_FALLBACK_KEY.to_string(), "1".to_string());
+        run_command(&cmd_refs, ctx);
+        true
     }
 
     fn become_ready(&mut self) {
         self.setup_phase = CliSetupPhase::Ready;
+        let backend = self.build_backend();
+
+        // Run the backend's one-time warm-up (e.g. start the WSL2 daemon).
+        if let Some(cmd) = backend.warmup() {
+            let cmd_refs: Vec<&str> = cmd.iter().map(|s| s.as_str()).collect();
+            run_command(&cmd_refs, cli::make_context(CMD_START_DAEMON));
+        }
+        self.backend = Some(backend);
+
         if self.custom_get_command.is_some() {
             eprintln!("im-switch: ready (custom commands)");
+        } else if self.is_fast_path() {
+            eprintln!("im-switch: ready (wsl2 fast path; install dir: {})", self.install_dir);
         } else {
             eprintln!("im-switch: ready (cli: {})", self.cli_path);
         }
@@ -535,6 +667,7 @@ register_plugin!(State);
 impl ZellijPlugin for State {
     fn load(&mut self, configuration: BTreeMap<String, String>) {
         self.strategy = config::parse_strategy(&configuration);
+        self.wsl2_server = config::parse_wsl2_server(&configuration);
         if let Some((get_cmd, set_cmd)) = config::parse_custom_commands(&configuration) {
             self.custom_get_command = Some(get_cmd);
             self.custom_set_command = Some(set_cmd);
